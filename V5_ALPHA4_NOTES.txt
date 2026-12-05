@@ -1,0 +1,19 @@
+MacroScope v0.5-alpha.4 — Economic intelligence expansion (private staging)
+New /research explorer: 36 economies, 18 comparable World Bank WDI indicators,
+1990 onwards subject to availability. Up to six countries in a single comparison;
+fixed-year cross-country ranking, data table and CSV export. No missing values
+are invented or interpolated. Sector output is real value added, not physical
+production; high-tech exports, ICT exports, renewables, internet adoption and
+credit are proxies, not market-size or investment-return forecasts.
+World Bank WDI API https://datahelpdesk.worldbank.org/knowledgebase/articles/898581
+Indicator-specific methodology links are shown in the explorer.
+Additive econ_observations/econ_sources tables retain the previous successful
+snapshot on provider or validation failure. Bounded single worker starts in
+staging, checks WDI each day, news and ONS every 30 minutes. Existing feeds and
+other IMF/UN/OECD views retained. Admin/moderators see collector status.
+Existing users, administrator rights, sessions, posts and other tables untouched.
+Close database connections explicitly after use. Existing volume remains mounted.
+Run python test_v4_backend.py and python -m unittest -v test_v5_moderation test_v5_intelligence.
+Provider tests use fixtures; real API availability and visual acceptance still
+need validation. No new IMF dataset, industry forecasts, or independent backup
+service in this release. Staging password protection must remain enabled.

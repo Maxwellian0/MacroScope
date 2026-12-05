@@ -9,6 +9,8 @@ from contextlib import closing
 from launch_config import settings, valid_gate, backup_database
 import threading, logging
 import moderation as mod
+import intelligence as econ
+from contextlib import contextmanager
 ROOT=Path(__file__).resolve().parent
 DB=ROOT/'macroscope.db'
 MODE='local'
@@ -27,10 +29,15 @@ def now(): return datetime.now(timezone.utc).isoformat()
 def conn():
     c=sqlite3.connect(DB,timeout=10);c.row_factory=sqlite3.Row;return c
 
+@contextmanager
+def transaction():
+    with closing(conn()) as c, c:
+        yield c
+
 def init():
     with closing(conn()) as c:
         c.execute('PRAGMA journal_mode=WAL')
-    with conn() as c:
+    with transaction() as c:
         c.executescript('''CREATE TABLE IF NOT EXISTS users(name TEXT PRIMARY KEY, salt TEXT NOT NULL, hash TEXT NOT NULL, prefs TEXT NOT NULL DEFAULT '{}');
         CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, name TEXT, expires REAL);
         CREATE TABLE IF NOT EXISTS posts(id INTEGER PRIMARY KEY, author TEXT, title TEXT, body TEXT, topic TEXT, region TEXT, created TEXT);
@@ -44,7 +51,8 @@ def init():
 
         if 'chart' not in [r[1] for r in c.execute('PRAGMA table_info(posts)')]:c.execute('ALTER TABLE posts ADD COLUMN chart TEXT')
 
-    with conn() as c:mod.init(c)
+    with transaction() as c:
+        mod.init(c);econ.init(c)
     seed=ROOT/'archive_seed.json'
     if seed.exists():archive_store(json.loads(seed.read_text(encoding='utf-8')))
 
@@ -151,12 +159,12 @@ def validate_chart(s):
     return {'dataset':ds,'indicator':ind,'mode':mode,'start':start,'end':end,'countries':countries}
 
 def archive_store(items):
-    with conn() as c:
+    with transaction() as c:
         for n in items:
             if n.get('url','').startswith('https://'):
                 c.execute('INSERT INTO archive VALUES(?,?,?) ON CONFLICT(url) DO UPDATE SET payload=excluded.payload,published=excluded.published',(n['url'],json.dumps(n,ensure_ascii=False),n.get('date','')))
 def archive_items():
-    with conn() as c:
+    with transaction() as c:
         items=[json.loads(r[0]) for r in c.execute('SELECT payload FROM archive ORDER BY published DESC')]
     return {'items':items}
 
@@ -274,17 +282,24 @@ class Handler(BaseHTTPRequestHandler):
         if not self.staging_gate():return
         try:
             if u.path=='/api/mod':
-                with conn() as c:
+                with transaction() as c:
                     user=auth(c,self.headers)
                     if not user:return self.sendjson({'error':'Sign in to MacroScope'},401)
-                    return self.sendjson(mod.dashboard(c,user,q.get('q',[''])[0]))
-            if u.path in ('/','/admin'):
+                    data=mod.dashboard(c,user,q.get('q',[''])[0])
+                    if data['role'] in ('admin','moderator'):data['sources']=econ.statuses(c)
+                    return self.sendjson(data)
+            if u.path=='/api/research/catalog':return self.sendjson(econ.catalog())
+            if u.path=='/api/research':
+                try:
+                    with transaction() as c:return self.sendjson(econ.series(c,q.get('metric',['NY.GDP.MKTP.KD.ZG'])[0],q.get('countries',['GBR,USA'])[0].split(','),int(q.get('start',['2000'])[0]),int(q.get('end',['2025'])[0]),int(q.get('year',['2024'])[0])))
+                except (ValueError,TypeError):return self.sendjson({'error':'Invalid research selection'},400)
+            if u.path in ('/','/admin','/research'):
                 if u.path=='/admin':
-                    with conn() as c:
+                    with transaction() as c:
                         if not auth(c,self.headers):return self.sendjson({'error':'Sign in on the MacroScope homepage first'},401)
-                raw=(ROOT/('admin.html' if u.path=='/admin' else 'index.html')).read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Cache-Control','no-store');self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw);return
+                raw=(ROOT/({'/admin':'admin.html','/research':'research.html'}.get(u.path,'index.html'))).read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Cache-Control','no-store');self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw);return
             if u.path=='/api/state':
-                with conn() as c:self.sendjson(state(c,auth(c,self.headers)));return
+                with transaction() as c:self.sendjson(state(c,auth(c,self.headers)));return
             if u.path=='/api/indicators':
                 region=q.get('region',['Global'])[0];topic=q.get('topic',['Growth'])[0]
                 if region not in CODES or topic not in IND: return self.sendjson({'error':'Unsupported indicator'},400)
@@ -299,7 +314,7 @@ class Handler(BaseHTTPRequestHandler):
                 archive_store(base['items']);return self.sendjson(base)
             if u.path=='/api/calendar':return self.sendjson(ons_releases(True))
             if u.path=='/api/community':
-                with conn() as c:return self.sendjson(community(c))
+                with transaction() as c:return self.sendjson(community(c))
             if u.path=='/api/profile':
                 region=q.get('region',['United Kingdom'])[0]
                 if region not in WB_CODES:return self.sendjson({'error':'Unsupported economy'},400)
@@ -341,7 +356,7 @@ class Handler(BaseHTTPRequestHandler):
                 v=str(d.get(k,'')).strip()
                 if not v or len(v)>maxlen:raise ValueError('Invalid '+k)
                 return v
-            with conn() as c:
+            with transaction() as c:
                 c.execute('BEGIN IMMEDIATE')
                 user=auth(c,self.headers);cookie=None
                 if urllib.parse.urlparse(self.path).path=='/api/mod':
@@ -410,13 +425,14 @@ if __name__=='__main__':
     if args.resolve:
         q,o,e=args.resolve
         if q not in ('uk-cpi','world-gdp','us-gdp') or o not in ('0','1') or not e.startswith('https://'):p.error('Use a known question, 0 or 1, and an HTTPS official evidence URL')
-        with conn() as c:c.execute('INSERT INTO resolutions VALUES(?,?,?)',(q,int(o),e))
+        with transaction() as c:c.execute('INSERT INTO resolutions VALUES(?,?,?)',(q,int(o),e))
     else:
         logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s')
         host='0.0.0.0' if MODE=='staging' else '127.0.0.1'
         stop=threading.Event()
         if MODE=='staging':
             threading.Thread(target=periodic_backups,args=(stop,86400),daemon=True).start()
+            threading.Thread(target=econ.collect,args=(stop,conn,request,news,ons_releases,archive_store),daemon=True).start()
         print(f'MacroScope {MODE}: listening on {host}:{args.port}',flush=True)
         try:
             with ThreadingHTTPServer((host,args.port),Handler) as httpd:httpd.serve_forever()
