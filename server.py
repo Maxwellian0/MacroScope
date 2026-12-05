@@ -8,6 +8,9 @@ from email.utils import parsedate_to_datetime
 from contextlib import closing
 from launch_config import settings, valid_gate, backup_database
 import threading, logging
+import security as sec
+from contextlib import contextmanager
+LIMITS=sec.Limits()
 ROOT=Path(__file__).resolve().parent
 DB=ROOT/'macroscope.db'
 MODE='local'
@@ -26,10 +29,15 @@ def now(): return datetime.now(timezone.utc).isoformat()
 def conn():
     c=sqlite3.connect(DB,timeout=10);c.row_factory=sqlite3.Row;return c
 
+@contextmanager
+def transaction():
+    with closing(conn()) as c, c:
+        yield c
+
 def init():
     with closing(conn()) as c:
         c.execute('PRAGMA journal_mode=WAL')
-    with conn() as c:
+    with transaction() as c:
         c.executescript('''CREATE TABLE IF NOT EXISTS users(name TEXT PRIMARY KEY, salt TEXT NOT NULL, hash TEXT NOT NULL, prefs TEXT NOT NULL DEFAULT '{}');
         CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, name TEXT, expires REAL);
         CREATE TABLE IF NOT EXISTS posts(id INTEGER PRIMARY KEY, author TEXT, title TEXT, body TEXT, topic TEXT, region TEXT, created TEXT);
@@ -43,6 +51,7 @@ def init():
 
         if 'chart' not in [r[1] for r in c.execute('PRAGMA table_info(posts)')]:c.execute('ALTER TABLE posts ADD COLUMN chart TEXT')
 
+    with transaction() as c:sec.migrate(c)
     seed=ROOT/'archive_seed.json'
     if seed.exists():archive_store(json.loads(seed.read_text(encoding='utf-8')))
 
@@ -149,12 +158,12 @@ def validate_chart(s):
     return {'dataset':ds,'indicator':ind,'mode':mode,'start':start,'end':end,'countries':countries}
 
 def archive_store(items):
-    with conn() as c:
+    with transaction() as c:
         for n in items:
             if n.get('url','').startswith('https://'):
                 c.execute('INSERT INTO archive VALUES(?,?,?) ON CONFLICT(url) DO UPDATE SET payload=excluded.payload,published=excluded.published',(n['url'],json.dumps(n,ensure_ascii=False),n.get('date','')))
 def archive_items():
-    with conn() as c:
+    with transaction() as c:
         items=[json.loads(r[0]) for r in c.execute('SELECT payload FROM archive ORDER BY published DESC')]
     return {'items':items}
 
@@ -229,7 +238,7 @@ def ons_releases(upcoming=True):
 def auth(c,headers):
     cookies=headers.get('Cookie','');token=next((x.strip()[5:] for x in cookies.split(';') if x.strip().startswith('msid=')),None)
     if not token:return None
-    row=c.execute('SELECT name FROM sessions WHERE token=? AND expires>?',(token,time.time())).fetchone();return row['name'] if row else None
+    row=c.execute('SELECT name FROM sessions WHERE token=? AND expires>?',(sec.session_key(token),time.time())).fetchone();return row['name'] if row else None
 
 def password_hash(p,salt): return hashlib.pbkdf2_hmac('sha256',p.encode(),bytes.fromhex(salt),300000).hex()
 
@@ -254,12 +263,18 @@ class Handler(BaseHTTPRequestHandler):
         super().end_headers()
     def staging_gate(self):
         if MODE != 'staging' or valid_gate(self.headers.get('Authorization'),STAGING_PASSWORD):return True
+        if not LIMITS.allow('gate-fail',120,60):
+            self.throttled();return False
         self.send_response(401)
         self.send_header('WWW-Authenticate','Basic realm="MacroScope staging", charset="UTF-8"')
         self.send_header('Cache-Control','no-store')
         self.send_header('Content-Length','0');self.end_headers();return False
+    def throttled(self):
+        sec.security_event('rate_limit')
+        return self.sendjson({'error':'Too many requests. Please wait before trying again.'},429)
     def sendjson(self,data,status=200,cookie=None):
         raw=json.dumps(data,ensure_ascii=False).encode();self.send_response(status);self.send_header('Content-Type','application/json; charset=utf-8');self.send_header('Cache-Control','no-store');self.send_header('Content-Length',str(len(raw)))
+        if status==429:self.send_header('Retry-After','300')
         if cookie:self.send_header('Set-Cookie',cookie+('; Secure' if MODE=='staging' else ''))
         self.end_headers();self.wfile.write(raw)
     def do_GET(self):
@@ -270,11 +285,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self.sendjson({'status':'ok'})
             except sqlite3.Error:return self.sendjson({'status':'unavailable'},503)
         if not self.staging_gate():return
+        if not LIMITS.allow('reads',600,60):return self.throttled()
         try:
             if u.path=='/':
                 raw=(ROOT/'index.html').read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Cache-Control','no-store');self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw);return
             if u.path=='/api/state':
-                with conn() as c:self.sendjson(state(c,auth(c,self.headers)));return
+                with transaction() as c:self.sendjson(state(c,auth(c,self.headers)));return
             if u.path=='/api/indicators':
                 region=q.get('region',['Global'])[0];topic=q.get('topic',['Growth'])[0]
                 if region not in CODES or topic not in IND: return self.sendjson({'error':'Unsupported indicator'},400)
@@ -289,7 +305,7 @@ class Handler(BaseHTTPRequestHandler):
                 archive_store(base['items']);return self.sendjson(base)
             if u.path=='/api/calendar':return self.sendjson(ons_releases(True))
             if u.path=='/api/community':
-                with conn() as c:return self.sendjson(community(c))
+                with transaction() as c:return self.sendjson(community(c))
             if u.path=='/api/profile':
                 region=q.get('region',['United Kingdom'])[0]
                 if region not in WB_CODES:return self.sendjson({'error':'Unsupported economy'},400)
@@ -315,6 +331,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:self.sendjson({'error':'Source unavailable; try again later.'},503)
     def do_POST(self):
         if not self.staging_gate():return
+        if not LIMITS.allow('writes',120,60):return self.throttled()
         if urllib.parse.urlparse(self.path).path not in ('/api/action','/api/community'):
             return self.sendjson({'error':'Not found'},404)
         if MODE=='staging' and self.headers.get('Origin')!=ORIGIN:
@@ -331,34 +348,57 @@ class Handler(BaseHTTPRequestHandler):
                 v=str(d.get(k,'')).strip()
                 if not v or len(v)>maxlen:raise ValueError('Invalid '+k)
                 return v
-            with conn() as c:
+            with transaction() as c:
+                if action in ('signup','login','change_password','logout','logout_all'):c.execute('BEGIN IMMEDIATE')
                 user=auth(c,self.headers);cookie=None
                 if action in ('signup','login'):
+                    if not LIMITS.allow('auth',30,60):return self.throttled()
                     name=txt('name',30);p=txt('password',128)
-                    if not re.fullmatch(r'[A-Za-z0-9_]{3,30}',name) or len(p)<8:raise ValueError('Use 3–30 letters/numbers/underscores and a password of at least 8 characters.')
+                    if not re.fullmatch(r'[A-Za-z0-9_]{3,30}',name) or not isinstance(d.get('password'),str):raise ValueError('Invalid username or password')
+                    if not LIMITS.allow(('auth',name.casefold()),8,60):return self.throttled()
+                    if action=='signup':p=sec.new_password(d['password'])
                     if action=='signup':
+                        if not LIMITS.allow('signup',5,300):return self.throttled()
                         salt=secrets.token_hex(16)
-                        try:c.execute('INSERT INTO users(name,salt,hash) VALUES(?,?,?)',(name,salt,password_hash(p,salt)))
+                        try:c.execute('INSERT INTO users(name,salt,hash) VALUES(?,?,?)',(name,salt,sec.password_record(p,salt)))
                         except sqlite3.IntegrityError:raise ValueError('Username already taken')
                     else:
                         r=c.execute('SELECT * FROM users WHERE name=?',(name,)).fetchone()
-                        if not r or not hmac.compare_digest(r['hash'],password_hash(p,r['salt'])):raise ValueError('Incorrect username or password')
-                    token=secrets.token_urlsafe(32);c.execute('INSERT INTO sessions VALUES(?,?,?)',(token,name,time.time()+86400*7));user=name;cookie=f'msid={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800'
+                        if not sec.verify_password(p,r):
+                            sec.security_event('login_failed');return self.sendjson({'error':'Incorrect username or password'},401)
+                        sec.upgrade_password(c,r,p)
+                    old=next((x.strip()[5:] for x in self.headers.get('Cookie','').split(';') if x.strip().startswith('msid=')),None)
+                    c.execute('DELETE FROM sessions WHERE token=? OR expires<=?',(sec.session_key(old),time.time()))
+                    token=secrets.token_urlsafe(32);c.execute('INSERT INTO sessions VALUES(?,?,?)',(sec.session_key(token),name,time.time()+86400*7));user=name;cookie=f'msid={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800'
                 elif action=='logout':
                     token=next((x.strip()[5:] for x in self.headers.get('Cookie','').split(';') if x.strip().startswith('msid=')),None)
-                    c.execute('DELETE FROM sessions WHERE token=?',(token,));user=None;cookie='msid=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0'
+                    c.execute('DELETE FROM sessions WHERE token=?',(sec.session_key(token),));user=None;cookie='msid=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0'
                 elif not user:return self.sendjson({'error':'Sign in to participate'},401)
+                elif not LIMITS.allow(('user',user),30,60):return self.throttled()
+                elif action=='logout_all':
+                    c.execute('DELETE FROM sessions WHERE name=?',(user,));user=None;cookie='msid=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0'
+                    sec.security_event('sessions_revoked')
+                elif action=='change_password':
+                    if not LIMITS.allow(('password_change',user),5,300):return self.throttled()
+                    r=c.execute('SELECT * FROM users WHERE name=?',(user,)).fetchone()
+                    if not sec.verify_password(txt('current',128),r):return self.sendjson({'error':'Incorrect password'},401)
+                    new=sec.new_password(d.get('new_password'));salt=secrets.token_hex(16)
+                    c.execute('UPDATE users SET salt=?,hash=? WHERE name=?',(salt,sec.password_record(new,salt),user))
+                    c.execute('DELETE FROM sessions WHERE name=?',(user,));user=None;cookie='msid=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0'
+                    sec.security_event('password_changed')
                 elif urllib.parse.urlparse(self.path).path=='/api/community':
                     community_action(c,user,d);c.commit();return self.sendjson(community(c))
                 elif action=='prefs':
                     p={'regions':[x for x in d.get('regions',[]) if x in REGIONS],'topics':[x for x in d.get('topics',[]) if x in TOPICS]};c.execute('UPDATE users SET prefs=? WHERE name=?',(json.dumps(p),user))
                 elif action=='post':
+                    if not LIMITS.allow(('post',user),5,60):return self.throttled()
                     topic=txt('topic',50);region=txt('region',50)
                     if topic not in TOPICS or region not in REGIONS:raise ValueError('Invalid category')
                     c.execute('INSERT INTO posts(author,title,body,topic,region,created,chart) VALUES(?,?,?,?,?,?,?)',(user,txt('title',160),txt('body',5000),topic,region,now(),json.dumps(validate_chart(d['chart'])) if d.get('chart') else None))
                 elif action in ('comment','vote'):
                     pid=int(d['id']);
                     if not c.execute('SELECT 1 FROM posts WHERE id=?',(pid,)).fetchone():raise ValueError('Post not found')
+                    if action=='comment' and not LIMITS.allow(('comment',user),10,60):return self.throttled()
                     if action=='comment':c.execute('INSERT INTO comments(post,author,body,created) VALUES(?,?,?,?)',(pid,user,txt('body',2000),now()))
                     elif c.execute('SELECT 1 FROM votes WHERE post=? AND author=?',(pid,user)).fetchone():c.execute('DELETE FROM votes WHERE post=? AND author=?',(pid,user))
                     else:c.execute('INSERT INTO votes VALUES(?,?)',(pid,user))
@@ -370,7 +410,9 @@ class Handler(BaseHTTPRequestHandler):
                 else:raise ValueError('Unknown action')
                 c.commit();self.sendjson(state(c,user),cookie=cookie)
         except (ValueError,KeyError,TypeError) as e:self.sendjson({'error':str(e)},400)
-        except Exception:self.sendjson({'error':'Unexpected server error'},500)
+        except Exception:
+            logging.error('Unhandled request failure')
+            self.sendjson({'error':'Unexpected server error'},500)
 def periodic_backups(stop, interval):
     while not stop.is_set():
         try:
@@ -394,7 +436,7 @@ if __name__=='__main__':
     if args.resolve:
         q,o,e=args.resolve
         if q not in ('uk-cpi','world-gdp','us-gdp') or o not in ('0','1') or not e.startswith('https://'):p.error('Use a known question, 0 or 1, and an HTTPS official evidence URL')
-        with conn() as c:c.execute('INSERT INTO resolutions VALUES(?,?,?)',(q,int(o),e))
+        with transaction() as c:c.execute('INSERT INTO resolutions VALUES(?,?,?)',(q,int(o),e))
     else:
         logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s')
         host='0.0.0.0' if MODE=='staging' else '127.0.0.1'

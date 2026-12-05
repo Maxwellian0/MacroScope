@@ -1,0 +1,17 @@
+MacroScope v0.5-alpha.2 — staging security increment
+Existing accounts and user content remain in SQLite. New password records use
+600,000 PBKDF2-SHA256 rounds; old records upgrade on successful login. Session
+tokens are migrated to SHA-256 digests. Existing valid cookies remain usable.
+The old alpha.1 code cannot authenticate upgraded credentials; do not roll back
+without a database migration/restore plan. The existing persistent volume is
+reused. Do not delete or replace it. Backups contain private account data.
+Profile controls allow password changes and sign-out of all active sessions.
+Passwords are never sent to a third-party service. Limits use a bounded,
+process-local store with aggregate and username/account quotas. This is a
+single-replica staging safeguard, not distributed or persistent anti-abuse.
+Run python test_v4_backend.py and python -m unittest -v test_v5_security.
+The latter includes inherited staging regression tests, legacy migration,
+password change and revocation, and throttling. JS syntax was checked.
+Email verification, forgotten-password recovery, production-grade HTTP server,
+distributed limits, a full security review, and CI remain outstanding.
+No email provider is configured. Do not remove staging protection.
