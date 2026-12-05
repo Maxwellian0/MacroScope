@@ -38,12 +38,24 @@ def init(c):
     CREATE TABLE IF NOT EXISTS econ_sources(key TEXT PRIMARY KEY, attempted REAL NOT NULL, successful REAL, provider_updated TEXT, status TEXT NOT NULL, detail TEXT NOT NULL);''')
 
 
+def request_page(request, url):
+    # Only retry transient transport/server failures; never retry access denials here.
+    for attempt in range(3):
+        try:
+            return request(url)
+        except HTTPError as exc:
+            if exc.code not in (502, 503, 504) or attempt == 2: raise
+        except (TimeoutError, ConnectionError, URLError):
+            if attempt == 2: raise
+        time.sleep(2 ** attempt)
+
+
 def fetch_series(code, request, end):
     if code not in METRICS: raise ValueError('Unknown metric')
     url = 'https://api.worldbank.org/v2/country/' + ';'.join(COUNTRIES) + '/indicator/' + code + f'?source=2&format=json&date={START}:{end}&per_page=500&ctrycode=y'
     seen = set(); points = []; total = pages = None; updated = ''
     for page in range(1, 21):
-        data = json.loads(request(url + f'&page={page}'))
+        data = json.loads(request_page(request, url + f'&page={page}'))
         if not isinstance(data,list) or len(data)!=2 or not isinstance(data[0],dict) or not isinstance(data[1],list): raise ValueError('Invalid WDI response')
         meta, rows = data
         n, count = int(meta['pages']), int(meta['total'])

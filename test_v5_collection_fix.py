@@ -40,4 +40,31 @@ class CollectionFixTests(StagingTests):
         with patch.object(s,'FEEDS',specs),patch.object(s,'request',request),patch.object(s,'CACHE',{}):
             data=s.news();self.assertEqual(data['sourcesOnline'],1);self.assertEqual(data['items'][0]['url'],'https://example.test/release');self.assertIn('Bad / Growth',data['sourceErrors'][0])
 
+class RetryTests(unittest.TestCase):
+    def test_transient_timeout_then_success(self):
+        from unittest.mock import Mock
+        request=Mock(side_effect=[TimeoutError(),b'ok'])
+        with patch.object(e.time,'sleep') as sleep:
+            self.assertEqual(e.request_page(request,'https://example.test'),b'ok')
+            self.assertEqual(request.call_count,2);sleep.assert_called_once_with(1)
+
+    def test_retry_limit_and_no_retry_on_denial(self):
+        from unittest.mock import Mock
+        for error,count in [(TimeoutError(),3),(HTTPError('https://example.test',403,'Forbidden',None,None),1),(HTTPError('https://example.test',429,'Rate limited',None,None),1)]:
+            request=Mock(side_effect=error)
+            with patch.object(e.time,'sleep'),self.assertRaises(type(error)):
+                e.request_page(request,'https://example.test')
+            self.assertEqual(request.call_count,count)
+
+    def test_bea_is_independent(self):
+        specs=[x for x in s.FEEDS if x[0] in ('US Bureau of Economic Analysis','US Bureau of Labor Statistics')]
+        self.assertEqual(len(specs),3)
+        def request(url):
+            if 'bls.gov' in url: raise HTTPError(url,403,'Forbidden',None,None)
+            return b'<rss><channel><item><title>Personal income and prices</title><link>https://www.bea.gov/news/example</link></item></channel></rss>'
+        with patch.object(s,'FEEDS',specs),patch.object(s,'request',request),patch.object(s,'CACHE',{}),patch.object(s,'archive_store'):
+            data=s.news()
+        self.assertEqual(data['sourcesOnline'],1);self.assertEqual(data['sourcesTotal'],3)
+        self.assertEqual(data['items'][0]['source'],'US Bureau of Economic Analysis');self.assertEqual(len(data['sourceErrors']),2)
+
 if __name__=='__main__':unittest.main()

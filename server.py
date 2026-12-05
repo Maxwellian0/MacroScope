@@ -25,6 +25,9 @@ FEEDS=[('Federal Reserve','United States','Interest rates','https://www.federalr
 
 FEEDS += [('US Bureau of Labor Statistics','United States','Inflation','https://www.bls.gov/feed/cpi.rss'),('US Bureau of Labor Statistics','United States','Labour','https://www.bls.gov/feed/empsit.rss'),('Statistics Canada','Canada','Growth','https://www150.statcan.gc.ca/n1/rss/dai-quo/36-eng.atom')]
 
+# Independent official US economic releases; these do not replace BLS CPI/payroll releases.
+FEEDS += [('US Bureau of Economic Analysis','United States','Growth','https://apps.bea.gov/rss/rss.xml')]
+
 def now(): return datetime.now(timezone.utc).isoformat()
 def conn():
     c=sqlite3.connect(DB,timeout=10);c.row_factory=sqlite3.Row;return c
@@ -56,9 +59,9 @@ def init():
     seed=ROOT/'archive_seed.json'
     if seed.exists():archive_store(json.loads(seed.read_text(encoding='utf-8')))
 
-def request(url):
+def request(url, timeout=8):
     req=urllib.request.Request(url,headers={'User-Agent':'MacroScopePrototype/1.0 (economic research dashboard)'})
-    with urllib.request.urlopen(req,timeout=8) as r: return r.read(5_000_000)
+    with urllib.request.urlopen(req,timeout=timeout) as r: return r.read(5_000_000)
 
 def cached(key,fn,ttl=1800):
     old=CACHE.get(key)
@@ -439,7 +442,7 @@ if __name__=='__main__':
         stop=threading.Event()
         if MODE=='staging':
             threading.Thread(target=periodic_backups,args=(stop,86400),daemon=True).start()
-            threading.Thread(target=econ.collect,args=(stop,conn,request,news,ons_releases,archive_store),daemon=True).start()
+            threading.Thread(target=econ.collect,args=(stop,conn,lambda url:request(url,timeout=20),news,ons_releases,archive_store),daemon=True).start()
         print(f'MacroScope {MODE}: listening on {host}:{args.port}',flush=True)
         try:
             with ThreadingHTTPServer((host,args.port),Handler) as httpd:httpd.serve_forever()
