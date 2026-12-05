@@ -8,6 +8,7 @@ from email.utils import parsedate_to_datetime
 from contextlib import closing
 from launch_config import settings, valid_gate, backup_database
 import threading, logging
+import moderation as mod
 ROOT=Path(__file__).resolve().parent
 DB=ROOT/'macroscope.db'
 MODE='local'
@@ -43,6 +44,7 @@ def init():
 
         if 'chart' not in [r[1] for r in c.execute('PRAGMA table_info(posts)')]:c.execute('ALTER TABLE posts ADD COLUMN chart TEXT')
 
+    with conn() as c:mod.init(c)
     seed=ROOT/'archive_seed.json'
     if seed.exists():archive_store(json.loads(seed.read_text(encoding='utf-8')))
 
@@ -229,18 +231,18 @@ def ons_releases(upcoming=True):
 def auth(c,headers):
     cookies=headers.get('Cookie','');token=next((x.strip()[5:] for x in cookies.split(';') if x.strip().startswith('msid=')),None)
     if not token:return None
-    row=c.execute('SELECT name FROM sessions WHERE token=? AND expires>?',(token,time.time())).fetchone();return row['name'] if row else None
+    row=c.execute('SELECT name FROM sessions WHERE token=? AND expires>?',(token,time.time())).fetchone();return row['name'] if row and mod.role(c,row['name'])!='suspended' else None
 
 def password_hash(p,salt): return hashlib.pbkdf2_hmac('sha256',p.encode(),bytes.fromhex(salt),300000).hex()
 
 def state(c,user):
-    posts=[dict(r) for r in c.execute('SELECT * FROM posts ORDER BY id DESC')]
+    posts=[dict(r) for r in mod.visible_posts(c)]
     for p in posts:
         p['chart']=json.loads(p['chart']) if p.get('chart') else None
-        p['comments']=[dict(r) for r in c.execute('SELECT author,body,created FROM comments WHERE post=? ORDER BY id',(p['id'],))]
+        p['comments']=[dict(r) for r in mod.visible_comments(c,p['id'])]
         p['votes']=c.execute('SELECT COUNT(*) FROM votes WHERE post=?',(p['id'],)).fetchone()[0];p['voted']=bool(c.execute('SELECT 1 FROM votes WHERE post=? AND author=?',(p['id'],user)).fetchone())
     prefs=json.loads(c.execute('SELECT prefs FROM users WHERE name=?',(user,)).fetchone()[0]) if user else {}
-    return {'user':user,'posts':posts,'prefs':prefs,'forecasts':[dict(r) for r in c.execute('SELECT * FROM forecasts')],'resolutions':[dict(r) for r in c.execute('SELECT * FROM resolutions')]}
+    return {'user':user,'role':mod.role(c,user),'announcement':mod.announcement(c),'posts':posts,'prefs':prefs,'forecasts':[dict(r) for r in c.execute('SELECT * FROM forecasts')],'resolutions':[dict(r) for r in c.execute('SELECT * FROM resolutions')]}
 
 class Handler(BaseHTTPRequestHandler):
     def setup(self):
@@ -271,8 +273,16 @@ class Handler(BaseHTTPRequestHandler):
             except sqlite3.Error:return self.sendjson({'status':'unavailable'},503)
         if not self.staging_gate():return
         try:
-            if u.path=='/':
-                raw=(ROOT/'index.html').read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Cache-Control','no-store');self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw);return
+            if u.path=='/api/mod':
+                with conn() as c:
+                    user=auth(c,self.headers)
+                    if not user:return self.sendjson({'error':'Sign in to MacroScope'},401)
+                    return self.sendjson(mod.dashboard(c,user,q.get('q',[''])[0]))
+            if u.path in ('/','/admin'):
+                if u.path=='/admin':
+                    with conn() as c:
+                        if not auth(c,self.headers):return self.sendjson({'error':'Sign in on the MacroScope homepage first'},401)
+                raw=(ROOT/('admin.html' if u.path=='/admin' else 'index.html')).read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Cache-Control','no-store');self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw);return
             if u.path=='/api/state':
                 with conn() as c:self.sendjson(state(c,auth(c,self.headers)));return
             if u.path=='/api/indicators':
@@ -315,7 +325,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:self.sendjson({'error':'Source unavailable; try again later.'},503)
     def do_POST(self):
         if not self.staging_gate():return
-        if urllib.parse.urlparse(self.path).path not in ('/api/action','/api/community'):
+        if urllib.parse.urlparse(self.path).path not in ('/api/action','/api/community','/api/mod'):
             return self.sendjson({'error':'Not found'},404)
         if MODE=='staging' and self.headers.get('Origin')!=ORIGIN:
             return self.sendjson({'error':'Invalid request origin'},403)
@@ -332,7 +342,10 @@ class Handler(BaseHTTPRequestHandler):
                 if not v or len(v)>maxlen:raise ValueError('Invalid '+k)
                 return v
             with conn() as c:
+                c.execute('BEGIN IMMEDIATE')
                 user=auth(c,self.headers);cookie=None
+                if urllib.parse.urlparse(self.path).path=='/api/mod':
+                    mod.action(c,user,d);c.commit();return self.sendjson({'ok':True})
                 if action in ('signup','login'):
                     name=txt('name',30);p=txt('password',128)
                     if not re.fullmatch(r'[A-Za-z0-9_]{3,30}',name) or len(p)<8:raise ValueError('Use 3–30 letters/numbers/underscores and a password of at least 8 characters.')
@@ -343,6 +356,7 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         r=c.execute('SELECT * FROM users WHERE name=?',(name,)).fetchone()
                         if not r or not hmac.compare_digest(r['hash'],password_hash(p,r['salt'])):raise ValueError('Incorrect username or password')
+                    if mod.role(c,name)=='suspended':return self.sendjson({'error':'Account suspended'},403)
                     token=secrets.token_urlsafe(32);c.execute('INSERT INTO sessions VALUES(?,?,?)',(token,name,time.time()+86400*7));user=name;cookie=f'msid={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800'
                 elif action=='logout':
                     token=next((x.strip()[5:] for x in self.headers.get('Cookie','').split(';') if x.strip().startswith('msid=')),None)
@@ -358,7 +372,8 @@ class Handler(BaseHTTPRequestHandler):
                     c.execute('INSERT INTO posts(author,title,body,topic,region,created,chart) VALUES(?,?,?,?,?,?,?)',(user,txt('title',160),txt('body',5000),topic,region,now(),json.dumps(validate_chart(d['chart'])) if d.get('chart') else None))
                 elif action in ('comment','vote'):
                     pid=int(d['id']);
-                    if not c.execute('SELECT 1 FROM posts WHERE id=?',(pid,)).fetchone():raise ValueError('Post not found')
+                    if not c.execute('SELECT 1 FROM posts p LEFT JOIN post_control m ON p.id=m.id WHERE p.id=? AND COALESCE(m.hidden,0)=0',(pid,)).fetchone():raise ValueError('Post not found')
+                    if action=='comment' and c.execute('SELECT 1 FROM post_control WHERE id=? AND locked=1',(pid,)).fetchone():raise ValueError('Discussion is locked')
                     if action=='comment':c.execute('INSERT INTO comments(post,author,body,created) VALUES(?,?,?,?)',(pid,user,txt('body',2000),now()))
                     elif c.execute('SELECT 1 FROM votes WHERE post=? AND author=?',(pid,user)).fetchone():c.execute('DELETE FROM votes WHERE post=? AND author=?',(pid,user))
                     else:c.execute('INSERT INTO votes VALUES(?,?)',(pid,user))
@@ -369,6 +384,7 @@ class Handler(BaseHTTPRequestHandler):
                     c.execute('INSERT INTO forecasts VALUES(?,?,?,?,?) ON CONFLICT(question,author) DO UPDATE SET probability=excluded.probability,reasoning=excluded.reasoning,updated=excluded.updated',(question,user,prob,txt('reasoning',2000),now()))
                 else:raise ValueError('Unknown action')
                 c.commit();self.sendjson(state(c,user),cookie=cookie)
+        except PermissionError as e:self.sendjson({'error':str(e)},403)
         except (ValueError,KeyError,TypeError) as e:self.sendjson({'error':str(e)},400)
         except Exception:self.sendjson({'error':'Unexpected server error'},500)
 def periodic_backups(stop, interval):

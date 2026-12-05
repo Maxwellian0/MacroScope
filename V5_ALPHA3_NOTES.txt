@@ -1,0 +1,4 @@
+MacroScope v0.5-alpha.3 — private staging community management
+Based on stable alpha.1. Alpha.2 is preserved on v0.5-alpha2-security and is not merged.
+Additive tables for roles, moderation flags, reports, announcements, and audit history. No permanent deletion. /admin requires an existing MacroScope session. Members see guidelines and account reporting; moderators see moderation tools; administrator controls member roles and suspensions. Set a private random MACROSCOPE_ADMIN_SETUP_KEY (32+ characters) in Railway to enable one-time owner activation, sign in as the intended owner, enter key at /admin, then remove key. Never commit this key. Existing data volume must remain mounted.
+Local checks: python test_v4_backend.py; python -m unittest -v test_v5_moderation; JavaScript syntax checks. Live provider checks, browser visual tests, complete production security, pagination and independent backup restoration still outstanding. Keep staging protected.
