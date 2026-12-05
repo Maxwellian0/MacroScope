@@ -3,6 +3,7 @@ import json
 import math
 import time
 import logging
+from urllib.error import HTTPError, URLError
 from datetime import datetime, timezone
 from contextlib import closing
 
@@ -39,21 +40,33 @@ def init(c):
 
 def fetch_series(code, request, end):
     if code not in METRICS: raise ValueError('Unknown metric')
-    url = 'https://api.worldbank.org/v2/country/' + ';'.join(COUNTRIES) + '/indicator/' + code + f'?source=2&format=json&date={START}:{end}&per_page=2000'
-    data = json.loads(request(url))
-    if not isinstance(data,list) or len(data)!=2 or not isinstance(data[0],dict) or not isinstance(data[1],list): raise ValueError('Invalid WDI response')
-    meta, rows = data
-    if int(meta['pages']) != 1 or int(meta['total']) != len(rows): raise ValueError('Incomplete WDI response')
-    seen = set(); points = []
-    for row in rows:
-        country, year, value = row['countryiso3code'], int(row['date']), row['value']
-        if country not in COUNTRIES or not START<=year<=end or row['indicator']['id']!=code or (country,year) in seen: raise ValueError('Unexpected WDI observation')
-        seen.add((country,year))
-        if value is None: continue
-        if type(value) not in (int,float) or not math.isfinite(value): raise ValueError('Invalid WDI value')
-        points.append((code,country,year,value))
-    if not points or seen != {(c,y) for c in COUNTRIES for y in range(START,end+1)}: raise ValueError('Incomplete WDI coverage')
-    return points, str(meta.get('lastupdated') or '')[:32]
+    url = 'https://api.worldbank.org/v2/country/' + ';'.join(COUNTRIES) + '/indicator/' + code + f'?source=2&format=json&date={START}:{end}&per_page=500&ctrycode=y'
+    seen = set(); points = []; total = pages = None; updated = ''
+    for page in range(1, 21):
+        data = json.loads(request(url + f'&page={page}'))
+        if not isinstance(data,list) or len(data)!=2 or not isinstance(data[0],dict) or not isinstance(data[1],list): raise ValueError('Invalid WDI response')
+        meta, rows = data
+        n, count = int(meta['pages']), int(meta['total'])
+        if not 1<=n<=20 or not 1<=count<=len(COUNTRIES)*(end-START+1) or int(meta.get('page',1))!=page: raise ValueError('Invalid WDI pagination')
+        if page==1: pages,total,updated=n,count,str(meta.get('lastupdated') or '')[:32]
+        elif (n,count,str(meta.get('lastupdated') or '')[:32])!=(pages,total,updated): raise ValueError('WDI changed during collection')
+        for row in rows:
+            country, year, value = row['countryiso3code'], int(row['date']), row['value']
+            if country not in COUNTRIES or not START<=year<=end or row['indicator']['id']!=code or (country,year) in seen: raise ValueError('Unexpected WDI observation')
+            seen.add((country,year))
+            if value is None: continue
+            if type(value) not in (int,float) or not math.isfinite(value): raise ValueError('Invalid WDI value')
+            points.append((code,country,year,value))
+        if page==pages: break
+    if len(seen)!=total or not points: raise ValueError('Incomplete or empty WDI response')
+    return points, updated
+
+
+def error_kind(exc):
+    if isinstance(exc,HTTPError): return f'HTTP {exc.code}'
+    if isinstance(exc,URLError): return 'Network '+type(exc.reason).__name__
+    if isinstance(exc,ValueError) and str(exc) in {'Invalid WDI response','Invalid WDI pagination','WDI changed during collection','Unexpected WDI observation','Invalid WDI value','Incomplete or empty WDI response','Not an RSS or Atom feed','No usable feed items','No feeds reachable'}: return str(exc)
+    return type(exc).__name__
 
 
 def mark(c,key,status,detail='',updated=None):
@@ -70,37 +83,55 @@ def refresh(conn, request, code, end=None):
             mark(c,code,'ok',f'{len(points)} observations',updated)
         logging.info('WDI collection complete: %s (%s observations)',code,len(points))
         return True
-    except Exception:
-        with closing(conn()) as c,c: mark(c,code,'failed','Collection failed; last successful observations retained')
-        logging.warning('WDI collection failed: %s',code)
+    except Exception as exc:
+        detail=error_kind(exc)
+        with closing(conn()) as c,c: mark(c,code,'failed',detail+'; last successful observations retained')
+        logging.warning('WDI collection failed: %s (%s)',code,detail)
         return False
 
 
 def due(conn,key,interval):
     with closing(conn()) as c:
-        row=c.execute('SELECT attempted FROM econ_sources WHERE key=?',(key,)).fetchone()
-    return not row or time.time()-row[0]>=interval
+        row=c.execute('SELECT attempted,status FROM econ_sources WHERE key=?',(key,)).fetchone()
+    return not row or time.time()-row[0]>=(min(interval,900) if row[1]=='failed' else interval)
+
+
+def refresh_news(conn,news,ons,archive_store):
+    ok=0; total=0; details=[]
+    try:
+        data=news(); archive_store(data['items'])
+        total+=data['sourcesTotal']; ok+=0 if data.get('stale') else data['sourcesOnline']
+        details.append(f"RSS: {data['sourcesOnline']}/{data['sourcesTotal']}"+(' cached' if data.get('stale') else ''))
+        details.extend(data.get('sourceErrors',[]))
+    except Exception as exc:
+        total+=1; details.append('RSS unavailable: '+error_kind(exc))
+    total+=1
+    try:
+        extra=ons(False); archive_store(extra['items'])
+        if not extra.get('stale'): ok+=1; details.append('ONS: ok')
+        else: details.append('ONS: cached')
+    except Exception as exc: details.append('ONS: '+error_kind(exc))
+    status='ok' if ok==total else 'partial' if ok else 'failed'
+    detail='; '.join(details)[:2000]
+    with closing(conn()) as c,c: mark(c,'news',status,detail)
+    logging.info('News archive collection: %s (%s)',status,detail)
+    return status
 
 
 def collect(stop,conn,request,news,ons,archive_store):
     if stop.wait(5): return
+    # Retry failures immediately after a repaired deployment; do not invalidate good snapshots.
+    with closing(conn()) as c,c: c.execute("UPDATE econ_sources SET attempted=0 WHERE status IN ('failed','partial')")
     while not stop.is_set():
         try:
-            if due(conn,'news',1800):
-                try:
-                    data=news(); extra=ons(False); archive_store(data['items']+extra['items'])
-                    status='ok' if not data.get('stale') and not extra.get('stale') and data['sourcesOnline']==data['sourcesTotal'] else 'partial'
-                    detail=f"RSS feeds available: {data['sourcesOnline']}/{data['sourcesTotal']}; ONS included"
-                except Exception: status,detail='failed','At least one news collection step failed; saved archive retained'
-                with closing(conn()) as c,c: mark(c,'news',status,detail)
-                logging.info('News archive collection: %s',status)
+            if due(conn,'news',1800): refresh_news(conn,news,ons,archive_store)
             for code in METRICS:
                 if stop.is_set(): return
                 if due(conn,code,86400):
                     refresh(conn,request,code)
                     if stop.wait(1): return
         except Exception: logging.exception('Economic collection cycle failed')
-        if stop.wait(1800): return
+        if stop.wait(300): return
 
 
 def statuses(c):

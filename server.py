@@ -88,10 +88,13 @@ def news():
         source,region,topic,url=spec
         try:
             root=ET.fromstring(request(url));out=[]
-            for i in (root.findall('.//item') or root.findall('.//{http://www.w3.org/2005/Atom}entry'))[:12]:
+            if root.tag.rsplit('}',1)[-1].lower() not in ('rss','feed','rdf'):raise ValueError('Not an RSS or Atom feed')
+            entries=root.findall('.//item') or root.findall('.//{http://www.w3.org/2005/Atom}entry')
+            for i in entries[:12]:
                 ns='{http://www.w3.org/2005/Atom}';title=i.findtext('title') or i.findtext(ns+'title','');link=i.findtext('link','');date=i.findtext('pubDate') or i.findtext(ns+'published') or i.findtext(ns+'updated','')
                 if not link:
                     link=next((l.get('href','') for l in i.findall(ns+'link') if l.get('rel','alternate')=='alternate'),'')
+                link=urllib.parse.urljoin(url,link.strip()) if link else ''
                 if not title or not link.startswith('https://'):continue
                 try: date=parsedate_to_datetime(date).isoformat()
                 except Exception: pass
@@ -100,13 +103,17 @@ def news():
                 for t,words in {'Growth':['gdp','growth'],'Inflation':['inflation','prices'],'Labour':['employment','labour','labor','jobs'],'Financial markets':['bank','financial','market'],'Energy':['energy','oil'],'Trade':['trade','tariff'],'Public debt':['debt','fiscal'],'Technology & AI':['technology','artificial intelligence'],'Real estate':['housing','mortgage']}.items():
                     if any(w in text for w in words) and t not in tags: tags.append(t)
                 out.append(dict(title=title,url=link,date=date,source=source,region=region,topics=tags))
-            return out,True
-        except Exception:return [],False
+            if entries and not out:raise ValueError('No usable feed items')
+            return out,True,''
+        except Exception as exc:
+            detail=source+' / '+topic+': '+econ.error_kind(exc)
+            logging.warning('News source failed: %s',detail)
+            return [],False,detail
     def fetch():
         with ThreadPoolExecutor(max_workers=4) as ex: results=list(ex.map(feed,FEEDS))
-        items=[x for arr,ok in results for x in arr]
-        if not any(ok for arr,ok in results):raise ValueError('No feeds reachable')
-        return {'items':sorted(items,key=lambda x:x['date'],reverse=True),'fetched':now(),'stale':False,'sourcesOnline':sum(ok for arr,ok in results),'sourcesTotal':len(FEEDS)}
+        items=[x for arr,ok,err in results for x in arr]
+        if not any(ok for arr,ok,err in results):raise ValueError('No feeds reachable')
+        return {'items':sorted(items,key=lambda x:x['date'],reverse=True),'fetched':now(),'stale':False,'sourcesOnline':sum(ok for arr,ok,err in results),'sourcesTotal':len(FEEDS),'sourceErrors':[err for arr,ok,err in results if not ok]}
     data=cached('news',fetch,900);archive_store(data['items']);return data
 
 # World Development Indicators: real output levels in constant 2015 USD, and separate market indicators.
