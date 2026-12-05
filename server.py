@@ -10,6 +10,7 @@ from launch_config import settings, valid_gate, backup_database
 import threading, logging
 import moderation as mod
 import intelligence as econ
+import site_pages as site
 from contextlib import contextmanager
 ROOT=Path(__file__).resolve().parent
 DB=ROOT/'macroscope.db'
@@ -17,6 +18,7 @@ MODE='local'
 STAGING_PASSWORD=''
 ORIGIN=''
 CACHE={}
+CACHE_LOCKS=tuple(threading.RLock() for _ in range(64))
 TOPICS=['Growth','Inflation','Interest rates','Labour','Technology & AI','Real estate','Trade','Public debt','Energy','Financial markets']
 REGIONS=['Global','United Kingdom','United States','Euro area','China','India','Japan','Canada','Brazil','Australia','South Africa','Germany','France','Mexico','Indonesia','Nigeria','Saudi Arabia','South Korea','Italy','Spain']
 CODES=dict(zip(REGIONS,['WEO','GBR','USA','EURO','CHN','IND','JPN','CAN','BRA','AUS','ZAF','DEU','FRA','MEX','IDN','NGA','SAU','KOR','ITA','ESP']))
@@ -64,13 +66,16 @@ def request(url, timeout=8):
     with urllib.request.urlopen(req,timeout=timeout) as r: return r.read(5_000_000)
 
 def cached(key,fn,ttl=1800):
-    old=CACHE.get(key)
-    if old and time.time()-old[0]<ttl: return old[1]
-    try:
-        data=fn();CACHE[key]=(time.time(),data);return data
-    except Exception:
-        if old: return {**old[1],'stale':True}
-        raise
+    # Coalesce concurrent refreshes of the same key; preserve stale fallback semantics.
+    with CACHE_LOCKS[hash(key)%len(CACHE_LOCKS)]:
+        old=CACHE.get(key)
+        if old and time.time()-old[0]<ttl: return old[1]
+        try:
+            data=fn();CACHE[key]=(time.time(),data);return data
+        except Exception:
+            if old: return {**old[1],'stale':True}
+            raise
+
 
 def indicators(region,topic):
     code=CODES[region];ind=IND[topic];year=datetime.now().year
@@ -282,6 +287,11 @@ class Handler(BaseHTTPRequestHandler):
         raw=json.dumps(data,ensure_ascii=False).encode();self.send_response(status);self.send_header('Content-Type','application/json; charset=utf-8');self.send_header('Cache-Control','no-store');self.send_header('Content-Length',str(len(raw)))
         if cookie:self.send_header('Set-Cookie',cookie+('; Secure' if MODE=='staging' else ''))
         self.end_headers();self.wfile.write(raw)
+    def send_page(self, raw, status=200, content_type='text/html; charset=utf-8', compressed=False, vary=False):
+        self.send_response(status);self.send_header('Content-Type',content_type);self.send_header('Cache-Control','no-store')
+        if vary:self.send_header('Vary','Accept-Encoding')
+        if compressed:self.send_header('Content-Encoding','gzip')
+        self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw)
     def do_GET(self):
         u=urllib.parse.urlparse(self.path);q=urllib.parse.parse_qs(u.query)
         if u.path=='/healthz':
@@ -303,11 +313,15 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     with transaction() as c:return self.sendjson(econ.series(c,q.get('metric',['NY.GDP.MKTP.KD.ZG'])[0],q.get('countries',['GBR,USA'])[0].split(','),int(q.get('start',['2000'])[0]),int(q.get('end',['2025'])[0]),int(q.get('year',['2024'])[0])))
                 except (ValueError,TypeError):return self.sendjson({'error':'Invalid research selection'},400)
-            if u.path in ('/','/admin','/research'):
+            if u.path=='/robots.txt':return self.send_page(site.ROBOTS,content_type='text/plain; charset=utf-8')
+            if u.path=='/sitemap.xml':return self.sendjson({'error':'Sitemap is disabled in private staging'},404)
+            if u.path=='/favicon.svg':return self.send_page(site.static_bytes(ROOT/'favicon.svg'),content_type='image/svg+xml')
+            if u.path in site.PAGES:
                 if u.path=='/admin':
                     with transaction() as c:
-                        if not auth(c,self.headers):return self.sendjson({'error':'Sign in on the MacroScope homepage first'},401)
-                raw=(ROOT/({'/admin':'admin.html','/research':'research.html'}.get(u.path,'index.html'))).read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Cache-Control','no-store');self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw);return
+                        if not auth(c,self.headers):return self.send_page(site.error_page(401),401)
+                compressed=site.accepts_gzip(self.headers.get('Accept-Encoding',''))
+                return self.send_page(site.static_bytes(ROOT/site.PAGES[u.path],compressed),compressed=compressed,vary=True)
             if u.path=='/api/state':
                 with transaction() as c:self.sendjson(state(c,auth(c,self.headers)));return
             if u.path=='/api/indicators':
@@ -346,8 +360,12 @@ class Handler(BaseHTTPRequestHandler):
                 region=q.get('region',['United Kingdom'])[0]
                 if region not in WB_CODES:return self.sendjson({'error':'Unsupported economy'},400)
                 return self.sendjson(production(region))
-            return self.sendjson({'error':'Not found'},404)
-        except Exception as e:self.sendjson({'error':'Source unavailable; try again later.'},503)
+
+            if u.path.startswith('/api/'):return self.sendjson({'error':'Not found'},404)
+            return self.send_page(site.error_page(404),404)
+        except Exception:
+            if u.path.startswith('/api/'):return self.sendjson({'error':'Source unavailable; try again later.'},503)
+            return self.send_page(site.error_page(503),503)
     def do_POST(self):
         if not self.staging_gate():return
         if urllib.parse.urlparse(self.path).path not in ('/api/action','/api/community','/api/mod'):

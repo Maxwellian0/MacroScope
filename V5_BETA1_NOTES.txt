@@ -1,0 +1,8 @@
+MacroScope v0.5-beta.1 — private staging only
+Draft policies: /policies. Noindex and private access remain enabled.
+Public sitemap generator deliberately not served in staging.
+Optional device storage defaults off; existing local records stay dormant until explicit opt-in or explicit clearing. Server records unchanged.
+Hosted outage no longer becomes a browser-preview account.
+Static HTML gzip only; API/account responses are not compressed.
+Concurrent cache refreshes coalesce. No database schema changes.
+Before public launch: confirm operator identity/contact, lawful bases, retention, international transfers, eligibility, complaints/appeals, legal terms, storage audit, online safety scope and risk assessments, actual mobile devices, beta.2 security, independent backup restore, performance and accessibility measurements.
