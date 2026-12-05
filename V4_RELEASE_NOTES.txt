@@ -1,0 +1,73 @@
+MACROSCOPE v0.4 — WORLD INTELLIGENCE
+December 2026 development prototype
+
+RUN
+  Extract this ZIP, open the MacroScope directory in VS Code, run:
+      python server.py
+  Open http://127.0.0.1:8000 in a browser. Python 3.10+; no extra dependencies.
+  For a different port, use python server.py --port 8080.
+  Keep and back up an existing macroscope.db from v0.3 before upgrading.
+  The database creates the new sentiment and analyst profile tables automatically.
+  The separate HTML preview is local-only: it cannot fetch external data or
+  authenticate real accounts; its demo account name is not a secure login.
+
+NINE DEVELOPMENT MODULES
+1. 3D globe: canvas orthographic sphere, drag/keyboard rotation, zoom and
+   country selection. Natural Earth simplified boundaries; offline UN real
+   value-added growth (four economies), optional World Bank WDI yearly data
+   from 2000–2025 and five indicators. Missing values remain blank/grey.
+2. Global trade: original 2024 US Census goods-trade snapshot covering the
+   top 15 total-trade partners, nominal USD billions; separate import/export
+   views, partner route highlight, CSV. UN Comtrade public preview queries
+   for 18 reporters and selected partner economies, 2009–2025, availability
+   varies. Query mode is not a complete bilateral trade database. It does not
+   mix the Census snapshot and Comtrade figures; curves are schematic.
+3. Economic history: six curated historical events, era filtering and original
+   source links. This is not an exhaustive chronology.
+4. Country profiles: 18 selected national economies, 2000–2025 yearly World
+   Bank statistics, GDP growth graph, offline UN production where available,
+   related posts and news. Missing observations are not imputed.
+5. Community pulse: one current vote per signed-in account, region and time
+   horizon; revisable, last 30 days; net optimism = 100*(positive-negative)/n.
+   No representative-sample claim; shared API omits voter names. Preview
+   votes are browser-local only.
+6. Forecast challenge: the existing three 2027 questions form a fixed set;
+   participation status and final Brier ranking only for complete entries
+   after all questions resolve. No money or prizes. Admin must verify outcomes
+   from official evidence and use the existing --resolve CLI. This is not an
+   automated resolution system or a multi-season tournament platform.
+7. Scenario lab: baseline, rate shock and adjustable response coefficients,
+   output/price trajectories and CSV. Hypothetical deterministic sensitivity
+   model, not calibrated or suitable for real-world predictions. Persistent
+   shocks, no lags or feedback. Formula shown in the interface.
+8. Analyst profiles: authenticated public bio/interests, posts, forecast
+   history and mean Brier score. SQLite persistence; not verified credentials.
+9. News/calendar: added BLS CPI and jobs RSS, Statistics Canada Atom and ONS
+   published release API, alongside prior feeds. News refreshes every 15 min
+   while app is open; archive retains source links. ONS upcoming schedule
+   refreshes every 30 min while app is open; other calendars remain curated.
+   Provisional releases are labelled. No background closed-browser service.
+
+SOURCES
+UN Comtrade API: https://comtrade.un.org/en/api-docs
+US Census snapshot: https://www.census.gov/foreign-trade/statistics/highlights/top/top2412yr.html
+World Bank WDI API: https://datahelpdesk.worldbank.org/knowledgebase/articles/898581
+UN National Accounts: https://unstats.un.org/unsd/snaama/
+Natural Earth: https://www.naturalearthdata.com/about/terms-of-use/
+IMF timeline: https://www.imf.org/external/about/timeline/index.htm
+ONS release API: https://developer.ons.gov.uk/search/search-releases/
+BLS feeds: https://www.bls.gov/feed/
+Statistics Canada feeds: https://www.statcan.gc.ca/en/sc/rss
+
+TESTS AND LIMITATIONS
+JavaScript syntax validated; Chromium rendered all new pages and a selection
+of existing ones. Tested keyboard globe rotation, imports/exports selection,
+scenario recalculation, editable sentiment and profile form in preview.
+Run python test_v4_backend.py for temporary SQLite and mocked API parser tests.
+Live external requests failed DNS resolution in the development environment;
+source integrations are implemented against official documentation but remain
+unverified end to end. Browser file:// navigation was blocked in the test
+environment, so Chromium tested the HTML via set_content. Test on your own
+computer using the local server. Production hosting, authentication hardening,
+rate limits, privacy controls, moderation, ongoing data ingestion and source
+licensing review are needed before a public launch. No public deployment.

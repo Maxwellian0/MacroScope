@@ -1,0 +1,345 @@
+"""MacroScope local prototype server. Python 3.10+, no dependencies."""
+import os, json, sqlite3, secrets, hashlib, hmac, time, urllib.request, urllib.parse, xml.etree.ElementTree as ET, re
+from concurrent.futures import ThreadPoolExecutor
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from pathlib import Path
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+ROOT=Path(__file__).resolve().parent
+DB=ROOT/'macroscope.db'
+CACHE={}
+TOPICS=['Growth','Inflation','Interest rates','Labour','Technology & AI','Real estate','Trade','Public debt','Energy','Financial markets']
+REGIONS=['Global','United Kingdom','United States','Euro area','China','India','Japan','Canada','Brazil','Australia','South Africa','Germany','France','Mexico','Indonesia','Nigeria','Saudi Arabia','South Korea','Italy','Spain']
+CODES=dict(zip(REGIONS,['WEO','GBR','USA','EURO','CHN','IND','JPN','CAN','BRA','AUS','ZAF','DEU','FRA','MEX','IDN','NGA','SAU','KOR','ITA','ESP']))
+IND={'Growth':'NGDP_RPCH','Inflation':'PCPIPCH','Labour':'LUR','Public debt':'GGXWDG_NGDP'}
+FEEDS=[('Federal Reserve','United States','Interest rates','https://www.federalreserve.gov/feeds/press_monetary.xml'),('Bank of England','United Kingdom','Interest rates','https://www.bankofengland.co.uk/rss/news'),('ECB','Euro area','Interest rates','https://www.ecb.europa.eu/rss/press.html'),('Reserve Bank of Australia','Australia','Interest rates','https://www.rba.gov.au/rss/rss-cb-media-releases.xml')]
+
+FEEDS += [('US Bureau of Labor Statistics','United States','Inflation','https://www.bls.gov/feed/cpi.rss'),('US Bureau of Labor Statistics','United States','Labour','https://www.bls.gov/feed/empsit.rss'),('Statistics Canada','Canada','Growth','https://www150.statcan.gc.ca/n1/rss/dai-quo/36-eng.atom')]
+
+def now(): return datetime.now(timezone.utc).isoformat()
+def conn():
+    c=sqlite3.connect(DB,timeout=10);c.row_factory=sqlite3.Row;return c
+
+def init():
+    with conn() as c:
+        c.executescript('''CREATE TABLE IF NOT EXISTS users(name TEXT PRIMARY KEY, salt TEXT NOT NULL, hash TEXT NOT NULL, prefs TEXT NOT NULL DEFAULT '{}');
+        CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, name TEXT, expires REAL);
+        CREATE TABLE IF NOT EXISTS posts(id INTEGER PRIMARY KEY, author TEXT, title TEXT, body TEXT, topic TEXT, region TEXT, created TEXT);
+        CREATE TABLE IF NOT EXISTS comments(id INTEGER PRIMARY KEY, post INTEGER, author TEXT, body TEXT, created TEXT);
+        CREATE TABLE IF NOT EXISTS votes(post INTEGER, author TEXT, PRIMARY KEY(post,author));
+        CREATE TABLE IF NOT EXISTS forecasts(question TEXT, author TEXT, probability INTEGER, reasoning TEXT, updated TEXT, PRIMARY KEY(question,author));
+        CREATE TABLE IF NOT EXISTS archive(url TEXT PRIMARY KEY, payload TEXT NOT NULL, published TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS resolutions(question TEXT PRIMARY KEY, outcome INTEGER, evidence TEXT);
+        CREATE TABLE IF NOT EXISTS sentiment(author TEXT,region TEXT,period TEXT,value INTEGER,updated TEXT,PRIMARY KEY(author,region,period));
+        CREATE TABLE IF NOT EXISTS analyst_profiles(author TEXT PRIMARY KEY,bio TEXT,interests TEXT);''')
+
+        if 'chart' not in [r[1] for r in c.execute('PRAGMA table_info(posts)')]:c.execute('ALTER TABLE posts ADD COLUMN chart TEXT')
+
+    seed=ROOT/'archive_seed.json'
+    if seed.exists():archive_store(json.loads(seed.read_text(encoding='utf-8')))
+
+def request(url):
+    req=urllib.request.Request(url,headers={'User-Agent':'MacroScopePrototype/1.0 (economic research dashboard)'})
+    with urllib.request.urlopen(req,timeout=8) as r: return r.read(5_000_000)
+
+def cached(key,fn,ttl=1800):
+    old=CACHE.get(key)
+    if old and time.time()-old[0]<ttl: return old[1]
+    try:
+        data=fn();CACHE[key]=(time.time(),data);return data
+    except Exception:
+        if old: return {**old[1],'stale':True}
+        raise
+
+def indicators(region,topic):
+    code=CODES[region];ind=IND[topic];year=datetime.now().year
+    def fetch():
+        # World aggregate is identified as WEOWORLD by IMF; resolve known alternate IDs if necessary.
+        ids=['WEOWORLD','WEO','WORLD'] if region=='Global' else [code]
+        for cid in ids:
+            url=f'https://www.imf.org/external/datamapper/api/v1/{ind}/{cid}?periods='+','.join(map(str,range(year-5,year+3)))
+            try:
+                d=json.loads(request(url));series=d['values'][ind].get(cid,{})
+                if series: return {'series':series,'source':'IMF World Economic Outlook / DataMapper','url':'https://www.imf.org/external/datamapper/datasets/WEO','fetched':now(),'stale':False}
+            except Exception: continue
+        raise ValueError('No series returned by IMF')
+    return cached('ind:'+region+topic,fetch,3600)
+
+def news():
+    def feed(spec):
+        source,region,topic,url=spec
+        try:
+            root=ET.fromstring(request(url));out=[]
+            for i in (root.findall('.//item') or root.findall('.//{http://www.w3.org/2005/Atom}entry'))[:12]:
+                ns='{http://www.w3.org/2005/Atom}';title=i.findtext('title') or i.findtext(ns+'title','');link=i.findtext('link','');date=i.findtext('pubDate') or i.findtext(ns+'published') or i.findtext(ns+'updated','')
+                if not link:
+                    link=next((l.get('href','') for l in i.findall(ns+'link') if l.get('rel','alternate')=='alternate'),'')
+                if not title or not link.startswith('https://'):continue
+                try: date=parsedate_to_datetime(date).isoformat()
+                except Exception: pass
+                # Classification is deliberately conservative: source topic plus keyword matches.
+                text=title.lower(); tags=[topic]
+                for t,words in {'Growth':['gdp','growth'],'Inflation':['inflation','prices'],'Labour':['employment','labour','labor','jobs'],'Financial markets':['bank','financial','market'],'Energy':['energy','oil'],'Trade':['trade','tariff'],'Public debt':['debt','fiscal'],'Technology & AI':['technology','artificial intelligence'],'Real estate':['housing','mortgage']}.items():
+                    if any(w in text for w in words) and t not in tags: tags.append(t)
+                out.append(dict(title=title,url=link,date=date,source=source,region=region,topics=tags))
+            return out,True
+        except Exception:return [],False
+    def fetch():
+        with ThreadPoolExecutor(max_workers=4) as ex: results=list(ex.map(feed,FEEDS))
+        items=[x for arr,ok in results for x in arr]
+        if not any(ok for arr,ok in results):raise ValueError('No feeds reachable')
+        return {'items':sorted(items,key=lambda x:x['date'],reverse=True),'fetched':now(),'stale':False,'sourcesOnline':sum(ok for arr,ok in results),'sourcesTotal':len(FEEDS)}
+    data=cached('news',fetch,900);archive_store(data['items']);return data
+
+# World Development Indicators: real output levels in constant 2015 USD, and separate market indicators.
+WB_CODES={**CODES,'Global':'WLD','Euro area':'EMU'}
+WB_SERIES={'Agriculture & fishing':'NV.AGR.TOTL.KD','Industry (including construction)':'NV.IND.TOTL.KD','Manufacturing (subset)':'NV.IND.MANF.KD','Services':'NV.SRV.TOTL.KD','Total GDP':'NY.GDP.MKTP.KD'}
+WB_MARKETS={'High-tech exports (% of manufactured exports)':'TX.VAL.TECH.MF.ZS','ICT service exports (% of service exports)':'BX.GSR.CCIS.ZS','Renewable energy (% of final energy use)':'EG.FEC.RNEW.ZS','Internet use (% of population)':'IT.NET.USER.ZS','Exports of goods & services (% of GDP)':'NE.EXP.GNFS.ZS'}
+def production(region):
+    def fetch():
+        def get(pair):
+            name,code=pair
+            try:
+                d=json.loads(request(f'https://api.worldbank.org/v2/country/{WB_CODES[region]}/indicator/{code}?format=json&date=1999:{datetime.now().year}&per_page=100'))
+                if not isinstance(d,list) or len(d)<2 or not d[1]:return name,{}
+                return name,{str(r['date']):r['value']/(1e9 if name in WB_SERIES else 1) for r in d[1] if isinstance(r.get('value'),(int,float))}
+            except Exception:return name,{}
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            allseries=dict(pool.map(get,list(WB_SERIES.items())+list(WB_MARKETS.items())))
+        series={k:allseries[k] for k in WB_SERIES if allseries[k]}
+        markets={k:allseries[k] for k in WB_MARKETS if allseries[k]}
+        if not series:raise ValueError('No World Bank output data')
+        return {'series':series,'markets':markets,'source':'World Bank · World Development Indicators','url':'https://wdi.worldbank.org/table/4.2','unit':'USD billions, constant 2015 prices','kind':'World Bank historical series','fetched':now(),'total':'Total GDP','subset':['Manufacturing (subset)'],'note':'GDP includes taxes less subsidies on products; value added sectors do not necessarily sum to GDP. Manufacturing is a subset of industry. Historical values may be revised. Market indicators use percentages.','marketCodes':WB_MARKETS,'indicatorCodes':WB_SERIES}
+    return cached('production:'+region,fetch,21600)
+MAP_IND={'growth':'NY.GDP.MKTP.KD.ZG','inflation':'FP.CPI.TOTL.ZG','jobs':'SL.UEM.TOTL.ZS','manufacturing':'NV.IND.MANF.ZS','trade':'NE.EXP.GNFS.ZS'}
+def heatmap(ind,year):
+    code=MAP_IND[ind]
+    def fetch():
+        d=json.loads(request(f'https://api.worldbank.org/v2/country/all/indicator/{code}?format=json&date={year}&per_page=400'))
+        if not isinstance(d,list) or len(d)<2 or not d[1]:raise ValueError('No observations')
+        vals={r['countryiso3code']:r['value'] for r in d[1] if r.get('countryiso3code') and str(r.get('date'))==str(year) and isinstance(r.get('value'),(int,float))}
+        if not vals:raise ValueError('No observations')
+        return {'values':vals,'source':'World Bank · World Development Indicators','url':'https://data.worldbank.org/indicator/'+code,'fetched':now()}
+    return cached(f'heatmap:{ind}:{year}',fetch,21600)
+def watch(region,ind):
+    code=MAP_IND[ind]
+    def fetch():
+        d=json.loads(request(f'https://api.worldbank.org/v2/country/{WB_CODES[region]}/indicator/{code}?format=json&date=1999:{datetime.now().year}&per_page=100'))
+        if not isinstance(d,list) or len(d)<2 or not d[1]:raise ValueError('No observations')
+        series={r['date']:r['value'] for r in d[1] if isinstance(r.get('value'),(int,float))}
+        if not series:raise ValueError('No observations')
+        return {'series':series,'url':'https://data.worldbank.org/indicator/'+code,'fetched':now()}
+    return cached(f'watch:{region}:{ind}',fetch,900)
+def validate_chart(s):
+    if not isinstance(s,dict):raise ValueError('Invalid chart')
+    ds=s.get('dataset');ind=s.get('indicator');mode=s.get('mode');start=s.get('start');end=s.get('end');countries=s.get('countries')
+    un=json.loads((ROOT/'production_snapshot.json').read_text(encoding='utf-8'))
+    allowed={'un':(set(un),set(un['United Kingdom']['series']),{'index','growth'}),'wb':(set(REGIONS),set(WB_SERIES),{'level','index','growth'}),'markets':(set(REGIONS),set(WB_MARKETS),{'raw'}),'imf':(set(REGIONS),set(IND),{'raw'}),'oecd':({'Global','United States','Euro area','China'},{'Growth'},{'raw'})}
+    if ds not in allowed:raise ValueError('Invalid dataset')
+    cs,inds,modes=allowed[ds]
+    if ind not in inds or mode not in modes or not isinstance(start,int) or not isinstance(end,int) or not 1999<=start<=end<=2028 or not isinstance(countries,list) or not 1<=len(countries)<=6 or not all(isinstance(c,str) and c in cs for c in countries) or len(set(countries))!=len(countries):raise ValueError('Invalid chart selection')
+    return {'dataset':ds,'indicator':ind,'mode':mode,'start':start,'end':end,'countries':countries}
+
+def archive_store(items):
+    with conn() as c:
+        for n in items:
+            if n.get('url','').startswith('https://'):
+                c.execute('INSERT INTO archive VALUES(?,?,?) ON CONFLICT(url) DO UPDATE SET payload=excluded.payload,published=excluded.published',(n['url'],json.dumps(n,ensure_ascii=False),n.get('date','')))
+def archive_items():
+    with conn() as c:
+        items=[json.loads(r[0]) for r in c.execute('SELECT payload FROM archive ORDER BY published DESC')]
+    return {'items':items}
+
+# v0.4 data services; external calls are cached and fail explicitly.
+TRADE_CODES={'USA':842,'GBR':826,'CHN':156,'IND':699,'JPN':392,'CAN':124,'BRA':76,'AUS':36,'ZAF':710,'DEU':276,'FRA':251,'MEX':484,'IDN':360,'NGA':566,'SAU':682,'KOR':410,'ITA':381,'ESP':724,'NLD':528,'IRL':372,'VNM':704,'TWN':490}
+PROFILE_IND={'Population':'SP.POP.TOTL','GDP (current US$)':'NY.GDP.MKTP.CD','GDP per capita (current US$)':'NY.GDP.PCAP.CD','Real GDP growth':'NY.GDP.MKTP.KD.ZG','Consumer inflation':'FP.CPI.TOTL.ZG','Unemployment':'SL.UEM.TOTL.ZS','Manufacturing share':'NV.IND.MANF.ZS','Exports share':'NE.EXP.GNFS.ZS'}
+def trade(region,year,flow):
+    iso=WB_CODES[region]; reporter=TRADE_CODES[iso]
+    def fetch():
+        partners=[(k,v) for k,v in TRADE_CODES.items() if k!=iso];out=[]
+        # Query explicit partner codes, no world total or regional aggregates.
+        for i in range(0,len(partners),5):
+            batch=partners[i:i+5];params={'reporterCode':reporter,'period':year,'partnerCode':','.join(str(v) for k,v in batch),'cmdCode':'TOTAL','flowCode':flow,'partner2Code':0,'customsCode':'C00','motCode':0,'maxRecords':500}
+            response=json.loads(request('https://comtradeapi.un.org/public/v1/preview/C/A/HS?'+urllib.parse.urlencode(params)))
+            if not isinstance(response.get('data'),list):raise ValueError('Invalid trade source response')
+            for row in response['data']:
+                val=row.get('primaryValue');pcode=str(row.get('partnerCode'));code=next((k for k,v in batch if str(v)==pcode),None)
+                if code and isinstance(val,(int,float)) and val>=0 and str(row.get('period'))==str(year) and row.get('flowCode')==flow and str(row.get('cmdCode'))=='TOTAL':
+                    out.append({'code':code,'name':str(row.get('partnerDesc') or code),'value':val/1e9})
+        return {'rows':list({r['code']:r for r in out}.values()),'fetched':now(),'source':'UN Comtrade'}
+    return cached(f'trade:{iso}:{year}:{flow}',fetch,86400)
+def country_profile(region):
+    def fetch():
+        def one(pair):
+            label,code=pair
+            try:
+                data=json.loads(request(f'https://api.worldbank.org/v2/country/{WB_CODES[region]}/indicator/{code}?format=json&date=2000:2025&per_page=100'))
+                return label,{str(r['date']):r['value'] for r in data[1] or [] if isinstance(r.get('value'),(int,float))}
+            except Exception:return label,{}
+        with ThreadPoolExecutor(max_workers=4) as pool:series=dict(pool.map(one,PROFILE_IND.items()))
+        if not any(series.values()):raise ValueError('No data returned')
+        return {'series':series,'source':'World Bank WDI','fetched':now()}
+    return cached('profile:'+region,fetch,86400)
+def community(c):
+    cutoff=datetime.fromtimestamp(time.time()-30*86400,timezone.utc).isoformat()
+    # Aggregate inputs only; do not expose individual account names in shared sentiment data.
+    sentiment=[dict(r) for r in c.execute('SELECT region,period,value FROM sentiment WHERE updated>=?',(cutoff,))]
+    profiles={r['author']:{'bio':r['bio'],'interests':r['interests']} for r in c.execute('SELECT * FROM analyst_profiles')}
+    return {'sentiment':sentiment,'profiles':profiles}
+def community_action(c,user,d):
+    if d.get('action')=='sentiment':
+        region,period,value=d.get('region'),d.get('period'),d.get('value')
+        if region not in REGIONS or period not in ('3 months','12 months') or type(value) is not int or value not in (-1,0,1):raise ValueError('Invalid sentiment response')
+        c.execute('INSERT INTO sentiment VALUES(?,?,?,?,?) ON CONFLICT(author,region,period) DO UPDATE SET value=excluded.value,updated=excluded.updated',(user,region,period,value,now()))
+    elif d.get('action')=='profile':
+        bio,interests=d.get('bio',''),d.get('interests','')
+        if not isinstance(bio,str) or not isinstance(interests,str) or len(bio)>1000 or len(interests)>240:raise ValueError('Invalid profile')
+        c.execute('INSERT INTO analyst_profiles VALUES(?,?,?) ON CONFLICT(author) DO UPDATE SET bio=excluded.bio,interests=excluded.interests',(user,bio.strip(),interests.strip()))
+    else:raise ValueError('Unknown community action')
+def classify(title):
+    t=title.lower()
+    for topic,words in [('Inflation',('inflation','consumer price','producer price')),('Labour',('labour','labor','employment','earnings','wages')),('Trade',('trade','exports','imports')),('Public debt',('public sector finances','debt','borrowing')),('Real estate',('housing','house price','rental')),('Growth',('gdp','economic growth','gross domestic product','productivity','production','retail sales'))]:
+        if any(w in t for w in words):return topic
+    return None
+def ons_releases(upcoming=True):
+    def fetch():
+        typ='type-upcoming' if upcoming else 'type-published';params={'release-type':typ,'sort':'release_date_asc' if upcoming else 'release_date_desc','limit':100,'highlight':'false'}
+        url='https://api.beta.ons.gov.uk/v1/search/releases?'+urllib.parse.urlencode(params)
+        d=json.loads(request(url));items=[]
+        for r in d['releases']:
+            desc=r.get('description',{});title=desc.get('title','');topic=classify(title);day=desc.get('release_date','');uri=r.get('uri','')
+            if not topic or not re.fullmatch(r'\d{4}-\d{2}-\d{2}.*',day) or not uri.startswith('/') or uri.startswith('//') or desc.get('cancelled') or desc.get('postponed'):continue
+            link='https://www.ons.gov.uk'+uri
+            if upcoming:
+                if day[:10]<datetime.now(timezone.utc).date().isoformat():continue
+                items.append(dict(id='ons-live-'+hashlib.sha256(uri.encode()).hexdigest()[:16],day=day[:10],region='United Kingdom',topic=topic,title=title,source='ONS',url=link,provisional=not desc.get('finalised',False)))
+            elif desc.get('published'):
+                items.append(dict(title=title,region='United Kingdom',topics=[topic],date=day,source='ONS',url=link))
+        return {'items':items,'fetched':now()}
+    return cached('ons:'+str(upcoming),fetch,1800)
+
+def auth(c,headers):
+    cookies=headers.get('Cookie','');token=next((x.strip()[5:] for x in cookies.split(';') if x.strip().startswith('msid=')),None)
+    if not token:return None
+    row=c.execute('SELECT name FROM sessions WHERE token=? AND expires>?',(token,time.time())).fetchone();return row['name'] if row else None
+
+def password_hash(p,salt): return hashlib.pbkdf2_hmac('sha256',p.encode(),bytes.fromhex(salt),300000).hex()
+
+def state(c,user):
+    posts=[dict(r) for r in c.execute('SELECT * FROM posts ORDER BY id DESC')]
+    for p in posts:
+        p['chart']=json.loads(p['chart']) if p.get('chart') else None
+        p['comments']=[dict(r) for r in c.execute('SELECT author,body,created FROM comments WHERE post=? ORDER BY id',(p['id'],))]
+        p['votes']=c.execute('SELECT COUNT(*) FROM votes WHERE post=?',(p['id'],)).fetchone()[0];p['voted']=bool(c.execute('SELECT 1 FROM votes WHERE post=? AND author=?',(p['id'],user)).fetchone())
+    prefs=json.loads(c.execute('SELECT prefs FROM users WHERE name=?',(user,)).fetchone()[0]) if user else {}
+    return {'user':user,'posts':posts,'prefs':prefs,'forecasts':[dict(r) for r in c.execute('SELECT * FROM forecasts')],'resolutions':[dict(r) for r in c.execute('SELECT * FROM resolutions')]}
+
+class Handler(BaseHTTPRequestHandler):
+    def sendjson(self,data,status=200,cookie=None):
+        raw=json.dumps(data,ensure_ascii=False).encode();self.send_response(status);self.send_header('Content-Type','application/json; charset=utf-8');self.send_header('Cache-Control','no-store');self.send_header('Content-Length',str(len(raw)))
+        if cookie:self.send_header('Set-Cookie',cookie)
+        self.end_headers();self.wfile.write(raw)
+    def do_GET(self):
+        u=urllib.parse.urlparse(self.path);q=urllib.parse.parse_qs(u.query)
+        try:
+            if u.path=='/':
+                raw=(ROOT/'index.html').read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw);return
+            if u.path=='/api/state':
+                with conn() as c:self.sendjson(state(c,auth(c,self.headers)));return
+            if u.path=='/api/indicators':
+                region=q.get('region',['Global'])[0];topic=q.get('topic',['Growth'])[0]
+                if region not in CODES or topic not in IND: return self.sendjson({'error':'Unsupported indicator'},400)
+                return self.sendjson(indicators(region,topic))
+            if u.path=='/api/news':
+                try: base=news()
+                except Exception: base={'items':[],'fetched':now(),'sourcesOnline':0,'sourcesTotal':len(FEEDS)}
+                try:
+                    ons=ons_releases(False);base={**base,'items':base['items']+ons['items'],'sourcesOnline':base['sourcesOnline']+1,'sourcesTotal':base['sourcesTotal']+1,'stale':base.get('stale',False) or ons.get('stale',False)}
+                except Exception:base={**base,'sourcesTotal':base['sourcesTotal']+1}
+                if not base['sourcesOnline']:raise ValueError('No live sources available')
+                archive_store(base['items']);return self.sendjson(base)
+            if u.path=='/api/calendar':return self.sendjson(ons_releases(True))
+            if u.path=='/api/community':
+                with conn() as c:return self.sendjson(community(c))
+            if u.path=='/api/profile':
+                region=q.get('region',['United Kingdom'])[0]
+                if region not in WB_CODES:return self.sendjson({'error':'Unsupported economy'},400)
+                return self.sendjson(country_profile(region))
+            if u.path=='/api/trade':
+                region=q.get('region',['United States'])[0];year=int(q.get('year',['2024'])[0]);flow=q.get('flow',['X'])[0]
+                if WB_CODES.get(region) not in TRADE_CODES or not 2009<=year<=2025 or flow not in ('X','M'):return self.sendjson({'error':'Unsupported trade selection'},400)
+                return self.sendjson(trade(region,year,flow))
+            if u.path=='/api/heatmap':
+                ind=q.get('indicator',['growth'])[0];year=int(q.get('year',['2024'])[0])
+                if ind not in MAP_IND or not 2000<=year<=2025:return self.sendjson({'error':'Unsupported selection'},400)
+                return self.sendjson(heatmap(ind,year))
+            if u.path=='/api/watch':
+                ind=q.get('indicator',['growth'])[0];region=q.get('region',['United Kingdom'])[0]
+                if ind not in MAP_IND or region not in WB_CODES:return self.sendjson({'error':'Unsupported selection'},400)
+                return self.sendjson(watch(region,ind))
+            if u.path=='/api/archive':return self.sendjson(archive_items())
+            if u.path=='/api/production':
+                region=q.get('region',['United Kingdom'])[0]
+                if region not in WB_CODES:return self.sendjson({'error':'Unsupported economy'},400)
+                return self.sendjson(production(region))
+            return self.sendjson({'error':'Not found'},404)
+        except Exception as e:self.sendjson({'error':'Source unavailable; try again later.'},503)
+    def do_POST(self):
+        try:
+            if self.headers.get('Content-Type','').split(';')[0]!='application/json':return self.sendjson({'error':'JSON required'},415)
+            n=int(self.headers.get('Content-Length',0));
+            if n>65536:return self.sendjson({'error':'Request too large'},413)
+            d=json.loads(self.rfile.read(n));action=d.get('action');
+            def txt(k,maxlen):
+                v=str(d.get(k,'')).strip()
+                if not v or len(v)>maxlen:raise ValueError('Invalid '+k)
+                return v
+            with conn() as c:
+                user=auth(c,self.headers);cookie=None
+                if action in ('signup','login'):
+                    name=txt('name',30);p=txt('password',128)
+                    if not re.fullmatch(r'[A-Za-z0-9_]{3,30}',name) or len(p)<8:raise ValueError('Use 3–30 letters/numbers/underscores and a password of at least 8 characters.')
+                    if action=='signup':
+                        salt=secrets.token_hex(16)
+                        try:c.execute('INSERT INTO users(name,salt,hash) VALUES(?,?,?)',(name,salt,password_hash(p,salt)))
+                        except sqlite3.IntegrityError:raise ValueError('Username already taken')
+                    else:
+                        r=c.execute('SELECT * FROM users WHERE name=?',(name,)).fetchone()
+                        if not r or not hmac.compare_digest(r['hash'],password_hash(p,r['salt'])):raise ValueError('Incorrect username or password')
+                    token=secrets.token_urlsafe(32);c.execute('INSERT INTO sessions VALUES(?,?,?)',(token,name,time.time()+86400*7));user=name;cookie=f'msid={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800'
+                elif action=='logout':
+                    token=next((x.strip()[5:] for x in self.headers.get('Cookie','').split(';') if x.strip().startswith('msid=')),None)
+                    c.execute('DELETE FROM sessions WHERE token=?',(token,));user=None;cookie='msid=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0'
+                elif not user:return self.sendjson({'error':'Sign in to participate'},401)
+                elif urllib.parse.urlparse(self.path).path=='/api/community':
+                    community_action(c,user,d);c.commit();return self.sendjson(community(c))
+                elif action=='prefs':
+                    p={'regions':[x for x in d.get('regions',[]) if x in REGIONS],'topics':[x for x in d.get('topics',[]) if x in TOPICS]};c.execute('UPDATE users SET prefs=? WHERE name=?',(json.dumps(p),user))
+                elif action=='post':
+                    topic=txt('topic',50);region=txt('region',50)
+                    if topic not in TOPICS or region not in REGIONS:raise ValueError('Invalid category')
+                    c.execute('INSERT INTO posts(author,title,body,topic,region,created,chart) VALUES(?,?,?,?,?,?,?)',(user,txt('title',160),txt('body',5000),topic,region,now(),json.dumps(validate_chart(d['chart'])) if d.get('chart') else None))
+                elif action in ('comment','vote'):
+                    pid=int(d['id']);
+                    if not c.execute('SELECT 1 FROM posts WHERE id=?',(pid,)).fetchone():raise ValueError('Post not found')
+                    if action=='comment':c.execute('INSERT INTO comments(post,author,body,created) VALUES(?,?,?,?)',(pid,user,txt('body',2000),now()))
+                    elif c.execute('SELECT 1 FROM votes WHERE post=? AND author=?',(pid,user)).fetchone():c.execute('DELETE FROM votes WHERE post=? AND author=?',(pid,user))
+                    else:c.execute('INSERT INTO votes VALUES(?,?)',(pid,user))
+                elif action=='forecast':
+                    question=txt('question',50);prob=int(d['probability']);
+                    if question not in ('uk-cpi','world-gdp','us-gdp') or not 0<=prob<=100:raise ValueError('Invalid forecast')
+                    if datetime.now(timezone.utc)>=datetime(2027,12,1,tzinfo=timezone.utc) or c.execute('SELECT 1 FROM resolutions WHERE question=?',(question,)).fetchone():raise ValueError('Forecasting is closed')
+                    c.execute('INSERT INTO forecasts VALUES(?,?,?,?,?) ON CONFLICT(question,author) DO UPDATE SET probability=excluded.probability,reasoning=excluded.reasoning,updated=excluded.updated',(question,user,prob,txt('reasoning',2000),now()))
+                else:raise ValueError('Unknown action')
+                c.commit();self.sendjson(state(c,user),cookie=cookie)
+        except (ValueError,KeyError,TypeError) as e:self.sendjson({'error':str(e)},400)
+        except Exception:self.sendjson({'error':'Unexpected server error'},500)
+if __name__=='__main__':
+    import argparse
+    p=argparse.ArgumentParser();p.add_argument('--port',type=int,default=8000);p.add_argument('--resolve',nargs=3,metavar=('QUESTION','OUTCOME','EVIDENCE'));args=p.parse_args();init()
+    if args.resolve:
+        q,o,e=args.resolve
+        if q not in ('uk-cpi','world-gdp','us-gdp') or o not in ('0','1') or not e.startswith('https://'):p.error('Use a known question, 0 or 1, and an HTTPS official evidence URL')
+        with conn() as c:c.execute('INSERT INTO resolutions VALUES(?,?,?)',(q,int(o),e))
+    else:
+        print(f'MacroScope: http://127.0.0.1:{args.port}',flush=True);ThreadingHTTPServer(('127.0.0.1',args.port),Handler).serve_forever()

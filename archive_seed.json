@@ -1,0 +1,101 @@
+[
+  {
+    "title": "World Bank revises its global growth outlook",
+    "source": "World Bank",
+    "date": "2026-06-11",
+    "region": "Global",
+    "topics": [
+      "Growth",
+      "Energy",
+      "Inflation"
+    ],
+    "url": "https://www.worldbank.org/en/news/press-release/2026/06/11/global-economic-prospects-june-2026-press-release",
+    "summary": "The June report forecast world growth of 2.5% in 2026, citing energy and financing pressures."
+  },
+  {
+    "title": "Global growth amid trade and policy uncertainty",
+    "source": "World Bank",
+    "date": "2026-01-13",
+    "region": "Global",
+    "topics": [
+      "Growth",
+      "Trade"
+    ],
+    "url": "https://www.worldbank.org/en/news/press-release/2026/01/13/global-economic-prospects-january-2026-press-release",
+    "summary": "The January report projected world growth of 2.6% for 2026 and 2.7% for 2027."
+  },
+  {
+    "title": "Bank of England cuts Bank Rate to 3.75%",
+    "source": "Bank of England",
+    "date": "2025-12-18",
+    "region": "United Kingdom",
+    "topics": [
+      "Interest rates",
+      "Inflation"
+    ],
+    "url": "https://www.bankofengland.co.uk/monetary-policy-summary-and-minutes/2025/december-2025",
+    "summary": "The MPC voted 5\u20134 to reduce its policy rate by a quarter of a percentage point."
+  },
+  {
+    "title": "Federal Reserve publishes its December policy statement",
+    "source": "Federal Reserve",
+    "date": "2025-12-10",
+    "region": "United States",
+    "topics": [
+      "Interest rates",
+      "Inflation",
+      "Labour"
+    ],
+    "url": "https://www.federalreserve.gov/newsevents/pressreleases/monetary20251210a.htm",
+    "summary": "Read the committee\u2019s original policy decision and assessment of the economy."
+  },
+  {
+    "title": "ECB December monetary policy decision",
+    "source": "ECB",
+    "date": "2025-12-18",
+    "region": "Euro area",
+    "topics": [
+      "Interest rates",
+      "Inflation"
+    ],
+    "url": "https://www.ecb.europa.eu/press/pr/date/2025/html/ecb.mp251218~58b0e415a6.en.html",
+    "summary": "The Governing Council published its decision and explained its data-dependent approach."
+  },
+  {
+    "title": "IMF October 2025 World Economic Outlook",
+    "source": "IMF",
+    "date": "2025-10-14",
+    "region": "Global",
+    "topics": [
+      "Growth",
+      "Trade",
+      "Inflation"
+    ],
+    "url": "https://www.imf.org/en/Publications/WEO/Issues/2025/10/14/world-economic-outlook-october-2025",
+    "summary": "At publication, the IMF projected global growth of 3.2% in 2025 and 3.1% in 2026."
+  },
+  {
+    "title": "World Bank warns of weaker global growth",
+    "source": "World Bank",
+    "date": "2025-06-10",
+    "region": "Global",
+    "topics": [
+      "Growth",
+      "Trade"
+    ],
+    "url": "https://www.worldbank.org/en/news/press-release/2025/06/10/global-economic-prospects-june-2025-press-release",
+    "summary": "The June report highlighted trade tensions and policy uncertainty as constraints on growth."
+  },
+  {
+    "title": "December Federal Reserve meeting minutes",
+    "source": "Federal Reserve",
+    "date": "2025-12-30",
+    "region": "United States",
+    "topics": [
+      "Interest rates",
+      "Inflation"
+    ],
+    "url": "https://www.federalreserve.gov/newsevents/pressreleases/monetary20251230a.htm",
+    "summary": "The published minutes detail the December 9\u201310 meeting."
+  }
+]

@@ -1,0 +1,278 @@
+{
+  "United Kingdom": {
+    "source": "UN Statistics Division \u00b7 National Accounts Main Aggregates",
+    "url": "https://data.un.org/Data.aspx?d=SNAAMA&f=grID%3A202%3BcurrID%3ANCU%3BpcFlag%3A0%3BcrID%3A826",
+    "unit": "GBP billions, constant 2020 prices",
+    "kind": "UN historical snapshot",
+    "series": {
+      "Agriculture & fishing": {
+        "2020": 14.528,
+        "2021": 14.942,
+        "2022": 16.082,
+        "2023": 15.174,
+        "2024": 15.198
+      },
+      "Mining, manufacturing & utilities": {
+        "2020": 263.707,
+        "2021": 254.648,
+        "2022": 235.478,
+        "2023": 227.923,
+        "2024": 224.611
+      },
+      "Manufacturing (subset)": {
+        "2020": 192.963,
+        "2021": 203.312,
+        "2022": 198.061,
+        "2023": 201.692,
+        "2024": 202.854
+      },
+      "Construction": {
+        "2020": 108.028,
+        "2021": 119.935,
+        "2022": 127.004,
+        "2023": 128.014,
+        "2024": 128.846
+      },
+      "Retail, trade & hospitality": {
+        "2020": 237.103,
+        "2021": 267.791,
+        "2022": 280.648,
+        "2023": 274.283,
+        "2024": 288.679
+      },
+      "Transport & communications": {
+        "2020": 187.315,
+        "2021": 203.889,
+        "2022": 231.18,
+        "2023": 244.413,
+        "2024": 237.875
+      },
+      "Other activities": {
+        "2020": 1107.71,
+        "2021": 1202.91,
+        "2022": 1260.866,
+        "2023": 1270.166,
+        "2024": 1290.795
+      },
+      "Total value added": {
+        "2020": 1918.391,
+        "2021": 2084.224,
+        "2022": 2182.967,
+        "2023": 2191.248,
+        "2024": 2217.278
+      }
+    },
+    "total": "Total value added",
+    "subset": [
+      "Manufacturing (subset)"
+    ],
+    "note": "Published UN national accounts estimates, rounded to 0.001 billion. Chain-linked series may not add exactly to totals. Manufacturing is included in mining, manufacturing & utilities."
+  },
+  "United States": {
+    "source": "UN Statistics Division \u00b7 National Accounts Main Aggregates",
+    "url": "https://data.un.org/Data.aspx?d=SNAAMA&f=grID%3A202%3BcurrID%3ANCU%3BpcFlag%3A0%3BcrID%3A840",
+    "unit": "USD billions, constant 2020 prices",
+    "kind": "UN historical snapshot",
+    "series": {
+      "Agriculture & fishing": {
+        "2020": 164.383,
+        "2021": 174.514,
+        "2022": 175.36,
+        "2023": 180.169,
+        "2024": 189.849
+      },
+      "Mining, manufacturing & utilities": {
+        "2020": 2705.407,
+        "2021": 2827.5,
+        "2022": 2788.309,
+        "2023": 2912.758,
+        "2024": 2997.341
+      },
+      "Manufacturing (subset)": {
+        "2020": 2156.754,
+        "2021": 2317.35,
+        "2022": 2298.075,
+        "2023": 2309.528,
+        "2024": 2379.362
+      },
+      "Construction": {
+        "2020": 958.662,
+        "2021": 982.671,
+        "2022": 922.112,
+        "2023": 922.735,
+        "2024": 967.634
+      },
+      "Retail, trade & hospitality": {
+        "2020": 3160.115,
+        "2021": 3285.003,
+        "2022": 3266.387,
+        "2023": 3404.542,
+        "2024": 3545.014
+      },
+      "Transport & communications": {
+        "2020": 2286.954,
+        "2021": 2605.749,
+        "2022": 2754.437,
+        "2023": 2923.52,
+        "2024": 3076.208
+      },
+      "Other activities": {
+        "2020": 12038.869,
+        "2021": 12673.284,
+        "2022": 13164.489,
+        "2023": 13272.604,
+        "2024": 13364.709
+      },
+      "Total value added": {
+        "2020": 21314.39,
+        "2021": 22625.656,
+        "2022": 23196.776,
+        "2023": 23877.454,
+        "2024": 24544.396
+      }
+    },
+    "total": "Total value added",
+    "subset": [
+      "Manufacturing (subset)"
+    ],
+    "note": "Published UN national accounts estimates, rounded to 0.001 billion. Chain-linked series may not add exactly to totals. Manufacturing is included in mining, manufacturing & utilities."
+  },
+  "China": {
+    "source": "UN Statistics Division \u00b7 National Accounts Main Aggregates",
+    "url": "https://data.un.org/Data.aspx?d=SNAAMA&f=grID%3A202%3BcurrID%3ANCU%3BpcFlag%3A0%3BcrID%3A156",
+    "unit": "CNY billions, constant 2020 prices",
+    "kind": "UN historical snapshot",
+    "series": {
+      "Agriculture & fishing": {
+        "2020": 8139.65,
+        "2021": 8716.31,
+        "2022": 9099.66,
+        "2023": 9480.25,
+        "2024": 9829.39
+      },
+      "Mining, manufacturing & utilities": {
+        "2020": 31123.12,
+        "2021": 34181,
+        "2022": 34964.13,
+        "2023": 36308.44,
+        "2024": 38381.35
+      },
+      "Manufacturing (subset)": {
+        "2020": 26472.93,
+        "2021": 29086.218,
+        "2022": 29731.869,
+        "2023": 30885.02,
+        "2024": 32648.835
+      },
+      "Construction": {
+        "2020": 7275.12,
+        "2021": 7356.71,
+        "2022": 7570.78,
+        "2023": 8111.59,
+        "2024": 8423.8
+      },
+      "Retail, trade & hospitality": {
+        "2020": 11442.46,
+        "2021": 12914.2,
+        "2022": 13280.96,
+        "2023": 14408.48,
+        "2024": 15223.1
+      },
+      "Transport & communications": {
+        "2020": 7955.53,
+        "2021": 8204.283,
+        "2022": 8643.651,
+        "2023": 9175.567,
+        "2024": 9523.826
+      },
+      "Other activities": {
+        "2020": 37550.86,
+        "2021": 40983.457,
+        "2022": 42317.859,
+        "2023": 44668.613,
+        "2024": 46850.604
+      },
+      "Total value added": {
+        "2020": 103486.75,
+        "2021": 112355.653,
+        "2022": 115877.091,
+        "2023": 122151.654,
+        "2024": 128231.577
+      }
+    },
+    "total": "Total value added",
+    "subset": [
+      "Manufacturing (subset)"
+    ],
+    "note": "Published UN national accounts estimates, rounded to 0.001 billion. Chain-linked series may not add exactly to totals. Manufacturing is included in mining, manufacturing & utilities."
+  },
+  "India": {
+    "source": "UN Statistics Division \u00b7 National Accounts Main Aggregates",
+    "url": "https://data.un.org/Data.aspx?d=SNAAMA&f=grID%3A202%3BcurrID%3ANCU%3BpcFlag%3A0%3BcrID%3A356",
+    "unit": "INR billions, constant 2020 prices",
+    "kind": "UN historical snapshot",
+    "series": {
+      "Agriculture & fishing": {
+        "2020": 37064.694,
+        "2021": 38778.252,
+        "2022": 41206.173,
+        "2023": 42301.719,
+        "2024": 44258.736
+      },
+      "Mining, manufacturing & utilities": {
+        "2020": 36284.144,
+        "2021": 39775.105,
+        "2022": 39777.012,
+        "2023": 44147.035,
+        "2024": 46131.976
+      },
+      "Manufacturing (subset)": {
+        "2020": 28034.947,
+        "2021": 30825.888,
+        "2022": 30288.224,
+        "2023": 34014.384,
+        "2024": 35551.583
+      },
+      "Construction": {
+        "2020": 13595.115,
+        "2021": 16301.672,
+        "2022": 17786.514,
+        "2023": 19637.805,
+        "2024": 21474.814
+      },
+      "Retail, trade & hospitality": {
+        "2020": 21703.531,
+        "2021": 23701.046,
+        "2022": 26015.136,
+        "2023": 28447.799,
+        "2024": 30476.235
+      },
+      "Transport & communications": {
+        "2020": 19170.472,
+        "2021": 20940.206,
+        "2022": 23123.483,
+        "2023": 25182.289,
+        "2024": 26997.45
+      },
+      "Other activities": {
+        "2020": 54292.016,
+        "2021": 59254.918,
+        "2022": 65498.407,
+        "2023": 71302.263,
+        "2024": 76436.218
+      },
+      "Total value added": {
+        "2020": 182109.971,
+        "2021": 199183.598,
+        "2022": 213554.325,
+        "2023": 231832.982,
+        "2024": 246702.95
+      }
+    },
+    "total": "Total value added",
+    "subset": [
+      "Manufacturing (subset)"
+    ],
+    "note": "Published UN national accounts estimates, rounded to 0.001 billion. Chain-linked series may not add exactly to totals. Manufacturing is included in mining, manufacturing & utilities."
+  }
+}
