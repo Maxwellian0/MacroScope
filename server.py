@@ -1,12 +1,18 @@
-"""MacroScope local prototype server. Python 3.10+, no dependencies."""
+"""MacroScope v0.5 private staging server; not approved for public launch."""
 import os, json, sqlite3, secrets, hashlib, hmac, time, urllib.request, urllib.parse, xml.etree.ElementTree as ET, re
 from concurrent.futures import ThreadPoolExecutor
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from contextlib import closing
+from launch_config import settings, valid_gate, backup_database
+import threading, logging
 ROOT=Path(__file__).resolve().parent
 DB=ROOT/'macroscope.db'
+MODE='local'
+STAGING_PASSWORD=''
+ORIGIN=''
 CACHE={}
 TOPICS=['Growth','Inflation','Interest rates','Labour','Technology & AI','Real estate','Trade','Public debt','Energy','Financial markets']
 REGIONS=['Global','United Kingdom','United States','Euro area','China','India','Japan','Canada','Brazil','Australia','South Africa','Germany','France','Mexico','Indonesia','Nigeria','Saudi Arabia','South Korea','Italy','Spain']
@@ -21,6 +27,8 @@ def conn():
     c=sqlite3.connect(DB,timeout=10);c.row_factory=sqlite3.Row;return c
 
 def init():
+    with closing(conn()) as c:
+        c.execute('PRAGMA journal_mode=WAL')
     with conn() as c:
         c.executescript('''CREATE TABLE IF NOT EXISTS users(name TEXT PRIMARY KEY, salt TEXT NOT NULL, hash TEXT NOT NULL, prefs TEXT NOT NULL DEFAULT '{}');
         CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, name TEXT, expires REAL);
@@ -235,15 +243,36 @@ def state(c,user):
     return {'user':user,'posts':posts,'prefs':prefs,'forecasts':[dict(r) for r in c.execute('SELECT * FROM forecasts')],'resolutions':[dict(r) for r in c.execute('SELECT * FROM resolutions')]}
 
 class Handler(BaseHTTPRequestHandler):
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(20)
+    def end_headers(self):
+        self.send_header('X-Content-Type-Options','nosniff')
+        self.send_header('X-Frame-Options','DENY')
+        self.send_header('Referrer-Policy','strict-origin-when-cross-origin')
+        self.send_header('X-Robots-Tag','noindex, nofollow')
+        super().end_headers()
+    def staging_gate(self):
+        if MODE != 'staging' or valid_gate(self.headers.get('Authorization'),STAGING_PASSWORD):return True
+        self.send_response(401)
+        self.send_header('WWW-Authenticate','Basic realm="MacroScope staging", charset="UTF-8"')
+        self.send_header('Cache-Control','no-store')
+        self.send_header('Content-Length','0');self.end_headers();return False
     def sendjson(self,data,status=200,cookie=None):
         raw=json.dumps(data,ensure_ascii=False).encode();self.send_response(status);self.send_header('Content-Type','application/json; charset=utf-8');self.send_header('Cache-Control','no-store');self.send_header('Content-Length',str(len(raw)))
-        if cookie:self.send_header('Set-Cookie',cookie)
+        if cookie:self.send_header('Set-Cookie',cookie+('; Secure' if MODE=='staging' else ''))
         self.end_headers();self.wfile.write(raw)
     def do_GET(self):
         u=urllib.parse.urlparse(self.path);q=urllib.parse.parse_qs(u.query)
+        if u.path=='/healthz':
+            try:
+                with closing(conn()) as c:c.execute('SELECT name FROM users LIMIT 1').fetchone()
+                return self.sendjson({'status':'ok'})
+            except sqlite3.Error:return self.sendjson({'status':'unavailable'},503)
+        if not self.staging_gate():return
         try:
             if u.path=='/':
-                raw=(ROOT/'index.html').read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw);return
+                raw=(ROOT/'index.html').read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Cache-Control','no-store');self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw);return
             if u.path=='/api/state':
                 with conn() as c:self.sendjson(state(c,auth(c,self.headers)));return
             if u.path=='/api/indicators':
@@ -285,11 +314,19 @@ class Handler(BaseHTTPRequestHandler):
             return self.sendjson({'error':'Not found'},404)
         except Exception as e:self.sendjson({'error':'Source unavailable; try again later.'},503)
     def do_POST(self):
+        if not self.staging_gate():return
+        if urllib.parse.urlparse(self.path).path not in ('/api/action','/api/community'):
+            return self.sendjson({'error':'Not found'},404)
+        if MODE=='staging' and self.headers.get('Origin')!=ORIGIN:
+            return self.sendjson({'error':'Invalid request origin'},403)
         try:
             if self.headers.get('Content-Type','').split(';')[0]!='application/json':return self.sendjson({'error':'JSON required'},415)
             n=int(self.headers.get('Content-Length',0));
             if n>65536:return self.sendjson({'error':'Request too large'},413)
-            d=json.loads(self.rfile.read(n));action=d.get('action');
+            if n<=0:return self.sendjson({'error':'Invalid request length'},400)
+            d=json.loads(self.rfile.read(n));
+            if not isinstance(d,dict):return self.sendjson({'error':'JSON object required'},400)
+            action=d.get('action');
             def txt(k,maxlen):
                 v=str(d.get(k,'')).strip()
                 if not v or len(v)>maxlen:raise ValueError('Invalid '+k)
@@ -334,12 +371,37 @@ class Handler(BaseHTTPRequestHandler):
                 c.commit();self.sendjson(state(c,user),cookie=cookie)
         except (ValueError,KeyError,TypeError) as e:self.sendjson({'error':str(e)},400)
         except Exception:self.sendjson({'error':'Unexpected server error'},500)
+def periodic_backups(stop, interval):
+    while not stop.is_set():
+        try:
+            path=backup_database(DB)
+            # Keep seven daily snapshots on the volume; Railway backups are separate.
+            for old in sorted(path.parent.glob('macroscope-*.db'),reverse=True)[7:]:old.unlink()
+            logging.info('SQLite backup complete: %s',path.name)
+        except Exception:
+            logging.exception('SQLite backup failed')
+        if stop.wait(interval):break
+
 if __name__=='__main__':
     import argparse
-    p=argparse.ArgumentParser();p.add_argument('--port',type=int,default=8000);p.add_argument('--resolve',nargs=3,metavar=('QUESTION','OUTCOME','EVIDENCE'));args=p.parse_args();init()
+    p=argparse.ArgumentParser();p.add_argument('--port',type=int,default=int(os.environ.get('PORT','8000')));p.add_argument('--backup',action='store_true');p.add_argument('--resolve',nargs=3,metavar=('QUESTION','OUTCOME','EVIDENCE'));args=p.parse_args()
+    try:MODE,DB,STAGING_PASSWORD,ORIGIN=settings(ROOT)
+    except ValueError as e:p.error(str(e))
+    os.umask(0o077)
+    if args.backup:
+        print(backup_database(DB));raise SystemExit(0)
+    init()
     if args.resolve:
         q,o,e=args.resolve
         if q not in ('uk-cpi','world-gdp','us-gdp') or o not in ('0','1') or not e.startswith('https://'):p.error('Use a known question, 0 or 1, and an HTTPS official evidence URL')
         with conn() as c:c.execute('INSERT INTO resolutions VALUES(?,?,?)',(q,int(o),e))
     else:
-        print(f'MacroScope: http://127.0.0.1:{args.port}',flush=True);ThreadingHTTPServer(('127.0.0.1',args.port),Handler).serve_forever()
+        logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s')
+        host='0.0.0.0' if MODE=='staging' else '127.0.0.1'
+        stop=threading.Event()
+        if MODE=='staging':
+            threading.Thread(target=periodic_backups,args=(stop,86400),daemon=True).start()
+        print(f'MacroScope {MODE}: listening on {host}:{args.port}',flush=True)
+        try:
+            with ThreadingHTTPServer((host,args.port),Handler) as httpd:httpd.serve_forever()
+        finally:stop.set()

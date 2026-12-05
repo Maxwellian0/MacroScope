@@ -1,0 +1,6 @@
+.git
+__pycache__
+*.db*
+*.sqlite*
+backups
+.env*

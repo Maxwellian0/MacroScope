@@ -1,0 +1,62 @@
+MACROSCOPE v0.5-alpha.1 — PRIVATE STAGING FOUNDATION
+5 December 2026
+
+NOT A PUBLIC LAUNCH RELEASE. Existing frontend and all v0.4 economic features
+are retained. This update uses Python's prototype HTTP server behind Railway's
+HTTPS proxy for private testing only. Production server migration, full auth,
+account verification, spam/rate limits, moderation and live source verification
+remain outstanding. Never expose v0.4 or run this milestone in public mode.
+
+1. GitHub: create v0.5-launch from main. Upload the contents of this folder
+   (not the enclosing MacroScope directory) to that branch; keep main intact.
+   Do not upload any existing .db files, secrets or .env files to GitHub.
+   Include .gitignore and .dockerignore (use Git if browser upload omits them).
+2. Railway: select the MacroScope service, Settings > Source, select branch
+   v0.5-launch. Prefer an isolated staging environment, with no production data.
+   Railway automatically detects the root Dockerfile. Use one replica and leave
+   the start command blank (the Dockerfile runs python server.py). Set the
+   healthcheck path to /healthz and timeout to 120 seconds if available. No
+   railway.toml is included because Railway deprecated that configuration for
+   new services. Apply the settings in the dashboard.
+3. Attach a volume to the service, mount path /data. This directory must exist
+   at runtime; the app reads RAILWAY_VOLUME_MOUNT_PATH and will refuse to start
+   without it. SQLite stays on this volume between deployments. Keep staging
+   and production volumes separate. If an old local database needs importing,
+   back it up while stopped and migrate separately, not through GitHub.
+4. In Settings > Networking > Public Networking, generate a Railway domain.
+   This URL is internet-accessible but the staging app is password-gated. Do not
+   point a custom public domain here. If the app has not started yet, configure
+   the volume and variables first; you can use an HTTPS placeholder origin
+   temporarily and replace it with the actual domain before testing signups.
+5. In Variables set MACROSCOPE_MODE=staging, MACROSCOPE_ORIGIN=https://<your actual
+   Railway domain> (no trailing slash or path), and MACROSCOPE_STAGING_PASSWORD
+   to a fresh random ASCII password at least 24 characters with no spaces.
+   Keep the password private. Do not set PORT manually unless needed; Railway
+   provides it. The app will bind 0.0.0.0:$PORT in staging mode only.
+6. Deploy. Check logs for MacroScope staging: listening on 0.0.0.0 and a
+   successful SQLite backup. Visit https://<domain>/healthz and expect
+   {"status":"ok"}. Visit the root URL and expect a Basic Auth prompt. Enter
+   username staging and your staging password, then create a disposable test
+   account inside the site. Verify sign-up, forum posts and forecasts. Redeploy
+   once and check the same test account and posts still exist.
+7. Enable Railway volume backups (daily/weekly/monthly as appropriate). The app
+   also creates an online SQLite snapshot at startup and every 24 hours while
+   running, retaining the seven latest snapshots on the same volume. These
+   local snapshots are not independent disaster recovery; test a separate
+   Railway backup restore in a disposable environment before public release.
+   Avoid restoring over a live database. For local manual snapshot, run
+   python server.py --backup after a database exists.
+
+LOCAL TESTING
+Python 3.10+; run python server.py and visit http://127.0.0.1:8000.
+Existing local macroscope.db remains in the same path. Backup before upgrading.
+Run python test_v4_backend.py and python -m unittest -v test_v5_staging.
+Both suites passed in an offline local test environment. Verified mocked data
+parsing, staging gate, configuration validation, origin checks, secure cookie
+attributes, user/post/forecast persistence, backup integrity, and logout.
+Docker build, Railway HTTPS, deployed volume persistence and external live APIs
+have not been tested here. Test with disposable data only. Browser preview
+localStorage data is not automatically migrated into SQLite or across domains.
+
+NEXT: production-grade web server, account verification, session management,
+rate limits, moderation/reporting, scheduled economic ingestion and UI work.
