@@ -83,3 +83,13 @@ jobs:
               assert c.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
           print('Private staging smoke test passed')
           PY
+                - name: Scan container vulnerabilities
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
+        with:
+          version: 'v0.76.1'
+          image-ref: 'macroscope-review:ci'
+          format: 'table'
+          exit-code: '1'
+          ignore-unfixed: 'false'
+          severity: 'HIGH,CRITICAL'
+    
