@@ -1,0 +1,33 @@
+name: MacroScope regression
+on:
+  push:
+    branches: ['v0.5-beta1-review', 'v0.5-beta2-review', 'v0.5-launch']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        credential_upgrade: ["0", "1"]
+    env:
+      MACROSCOPE_TEST_UPGRADE: ${{ matrix.credential_upgrade }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python test_v4_backend.py
+      - run: python -m unittest -v test_v5_staging test_v5_moderation test_v5_intelligence test_v5_collection_fix test_v5_beta1 test_v5_credential_lab test_v5_beta2
+      - name: Check HTML script syntax
+        run: |
+          python - <<'PY'
+          import re, pathlib, subprocess, tempfile
+          for name in ('index.html','admin.html','research.html'):
+              for script in re.findall(r'<script(?:\s[^>]*)?>(.*?)</script>',pathlib.Path(name).read_text(),re.S):
+                  with tempfile.NamedTemporaryFile(suffix='.js',mode='w') as f:
+                      f.write(script);f.flush();subprocess.run(['node','--check',f.name],check=True)
+          PY
