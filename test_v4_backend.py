@@ -7,7 +7,9 @@ with tempfile.TemporaryDirectory() as d:
  with s.conn() as c:
   s.community_action(c,'alice',{'action':'sentiment','region':'United Kingdom','period':'12 months','value':1});s.community_action(c,'alice',{'action':'sentiment','region':'United Kingdom','period':'12 months','value':-1});s.community_action(c,'bob',{'action':'sentiment','region':'United Kingdom','period':'12 months','value':0});s.community_action(c,'alice',{'action':'profile','bio':'Researcher','interests':'GDP'})
  with s.conn() as c:
-  data=s.community(c);assert len(data['sentiment'])==2 and sum(x['value'] for x in data['sentiment'])==-1 and data['profiles']['alice']['bio']=='Researcher';assert all('author' not in r for r in data['sentiment'])
+  data=s.community(c);assert data['sentiment']==[] and data['profiles']['alice']['bio']=='Researcher'
+  for name in ('charlie','dan','eve'):s.community_action(c,name,{'action':'sentiment','region':'United Kingdom','period':'12 months','value':1})
+  data=s.community(c);assert data['sentiment']==[{'region':'United Kingdom','period':'12 months','count':5,'counts':[1,1,3]}]
   try:s.community_action(c,'alice',{'action':'sentiment','region':'United Kingdom','period':'12 months','value':5});raise AssertionError('invalid accepted')
   except ValueError:pass
   print('SQLite sentiment update, aggregation, profile persistence, validation passed')

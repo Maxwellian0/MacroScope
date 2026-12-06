@@ -1,0 +1,21 @@
+Beta.5 local verification, 6 December 2026
+Base beta.4 CI: 47703616236 both regression jobs passed; dependency audit,
+Docker build and non-root smoke passed; Trivy failed 47 HIGH, 0 CRITICAL.
+Local beta.5 ASGI suite before Docker-only candidate change:
+  MACROSCOPE_TEST_ASGI=1 MACROSCOPE_TEST_UPGRADE=0: Ran 117 tests in 31.269s,
+  OK (skipped=1) = 116 passes, real Redis test skipped.
+  MACROSCOPE_TEST_ASGI=1 MACROSCOPE_TEST_UPGRADE=1: Ran 117 tests in 34.467s,
+  OK (skipped=1) = 116 passes, real Redis test skipped.
+  Logs /tmp/beta5-final-0.log and /tmp/beta5-final-1.log, exit statuses 0.
+Targeted test_v5_beta5 rerun after Docker/workflow edits: 10 tests passed
+per credential mode (includes inherited staging checks). No application
+source edits after full local suite. Original backend script, JavaScript
+storage checks, Python compilation, inline JS syntax, workflow YAML parse,
+and bash syntax of workflow run steps passed.
+Local Python 3.13, cryptography 46.0.4, uvicorn 0.48.0, h11 0.16.0,
+click 8.1.8; not the exact deployment pins. No Redis or Docker/Trivy binary
+available locally. SQLite ResourceWarnings present in inherited suite;
+review and resolve during release readiness. Chromium navigation blocked
+by administrator policy; browser rendering/XSS validation not completed.
+No real provider, live data or Railway service accessed. The Alpine candidate
+is unbuilt and unscanned; CI must run on the exact uploaded revision.

@@ -27,7 +27,7 @@ class ModerationTests(StagingTests):
         self.assertEqual(self.req('/admin',cookie=member)[0],200)
         self.assertNotIn('users',self.data(member,'/api/mod'))
         self.assertEqual(self.mod(member,'claim',key='wrong'),403)
-        self.assertEqual(self.mod(owner,'claim',key=self.key),200)
+        status,h,_=self.req('/api/mod',{'action':'claim','key':self.key},cookie=owner);self.assertEqual(status,200);owner=h['Set-Cookie'].split(';')[0]
         self.assertEqual(self.mod(member,'claim',key=self.key),403)
         self.assertEqual(self.act(member,'post',title='GDP',body='Research',topic='Growth',region='Global'),200)
         pid=self.data(member)['posts'][0]['id']
@@ -39,6 +39,7 @@ class ModerationTests(StagingTests):
         self.assertEqual(self.mod(member,'report',kind='comment',target=cid,reason='duplicate'),400)
         self.assertEqual(self.mod(member,'report',kind='user',target='other',reason='Check account'),200)
         self.assertEqual(self.mod(owner,'promote',target='other',reason='Trusted reviewer'),200)
+        status,h,_=self.req('/api/action',{'action':'login','name':'other','password':'test-password-123'});self.assertEqual(status,200);other=h['Set-Cookie'].split(';')[0]
         self.assertEqual(self.mod(other,'suspend',target='member',reason='not allowed'),403)
         self.assertEqual(self.mod(other,'hide_comment',target=cid,reason='Review'),200)
         self.assertEqual(self.data(member)['posts'][0]['comments'],[])

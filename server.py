@@ -15,6 +15,7 @@ import account_security as sec
 import account_recovery as recovery
 import privacy
 import infrastructure as infra
+import security_review as hardening
 from contextlib import contextmanager
 ROOT=Path(__file__).resolve().parent
 DB=ROOT/'macroscope.db'
@@ -243,8 +244,8 @@ def country_profile(region):
     return cached('profile:'+region,fetch,86400)
 def community(c):
     cutoff=datetime.fromtimestamp(time.time()-30*86400,timezone.utc).isoformat()
-    # Aggregate inputs only; do not expose individual account names in shared sentiment data.
-    sentiment=[dict(r) for r in c.execute('SELECT region,period,value FROM sentiment WHERE updated>=?',(cutoff,))]
+    # Only publish cohort-level counts; suppress small cohorts.
+    sentiment=hardening.sentiment_counts(c,cutoff)
     profiles={r['author']:{'bio':r['bio'],'interests':r['interests']} for r in c.execute('SELECT p.* FROM analyst_profiles p LEFT JOIN privacy_settings v ON p.author=v.name WHERE COALESCE(v.profile_visible,1)=1')}
     return {'sentiment':sentiment,'profiles':profiles}
 def community_action(c,user,d):
@@ -322,6 +323,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Referrer-Policy','strict-origin-when-cross-origin')
         self.send_header('X-Robots-Tag','noindex, nofollow')
         self.send_header('Permissions-Policy','camera=(), microphone=(), geolocation=()')
+        self.send_header('Content-Security-Policy',hardening.csp(ROOT,urllib.parse.urlparse(self.path).path))
         if MODE=='staging':self.send_header('Strict-Transport-Security','max-age=86400')
         super().end_headers()
     def staging_gate(self):
@@ -439,7 +441,7 @@ class Handler(BaseHTTPRequestHandler):
             n=int(self.headers.get('Content-Length',0));
             if n>65536:return self.sendjson({'error':'Request too large'},413)
             if n<=0:return self.sendjson({'error':'Invalid request length'},400)
-            d=json.loads(self.rfile.read(n));
+            d=hardening.parse_json(self.rfile.read(n));
             if not isinstance(d,dict):return self.sendjson({'error':'JSON object required'},400)
             action=d.get('action')
             if not isinstance(action,str):return self.sendjson({'error':'Invalid action'},400)
@@ -485,11 +487,17 @@ class Handler(BaseHTTPRequestHandler):
                 user=auth(c,self.headers);cookie=None
                 if user and not LIMITS.allow(('user',user),60,60):return self.throttled()
                 if path=='/api/mod':
-                    mod.action(c,user,d);c.commit();return self.sendjson({'ok':True})
+                    mod.action(c,user,d)
+                    if action=='claim':
+                        # Claim is the only self-directed privilege elevation. Rotate the session.
+                        token=secrets.token_urlsafe(32);stored=sec.token_digest(token) if CREDENTIAL_UPGRADE else token
+                        c.execute('INSERT INTO sessions VALUES(?,?,?)',(stored,user,time.time()+86400*7))
+                        cookie=f'msid={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800'
+                    c.commit();return self.sendjson({'ok':True},cookie=cookie)
                 if action in ('signup','login'):
                     name=txt('name',30);p=txt('password',128)
                     if action=='signup':
-                        if c.execute('SELECT 1 FROM privacy_erasures WHERE lower(name)=lower(?)',(name,)).fetchone():raise ValueError('Username already taken')
+                        if c.execute('SELECT 1 FROM privacy_erasures WHERE lower(name)=lower(?)',(name,)).fetchone() or c.execute('SELECT 1 FROM users WHERE lower(name)=lower(?)',(name,)).fetchone():raise ValueError('Username already taken')
                         if CREDENTIAL_UPGRADE:salt,record=sec.new_record(d['password'])
                         else:
                             if len(p)<8:raise ValueError('Use a password of at least 8 characters.')
@@ -526,7 +534,7 @@ class Handler(BaseHTTPRequestHandler):
                 elif urllib.parse.urlparse(self.path).path=='/api/community':
                     community_action(c,user,d);c.commit();return self.sendjson(community(c))
                 elif action=='prefs':
-                    p={'regions':[x for x in d.get('regions',[]) if x in REGIONS],'topics':[x for x in d.get('topics',[]) if x in TOPICS]};c.execute('UPDATE users SET prefs=? WHERE name=?',(json.dumps(p),user))
+                    p=hardening.preferences(d,REGIONS,TOPICS);c.execute('UPDATE users SET prefs=? WHERE name=?',(json.dumps(p),user))
                 elif action=='post':
                     if not LIMITS.allow(('post',user),5,60):return self.throttled()
                     topic=txt('topic',50);region=txt('region',50)
@@ -551,7 +559,8 @@ class Handler(BaseHTTPRequestHandler):
                 c.commit();self.sendjson(state(c,user),cookie=cookie)
         except infra.RateBackendUnavailable:self.sendjson({'error':'Rate-limit service unavailable; retry later.'},503)
         except PermissionError as e:self.sendjson({'error':str(e)},403)
-        except (ValueError,KeyError,TypeError) as e:self.sendjson({'error':str(e)},400)
+        except ValueError as e:self.sendjson({'error':str(e)},400)
+        except (KeyError,TypeError,OverflowError):self.sendjson({'error':'Invalid request fields'},400)
         except Exception:self.sendjson({'error':'Unexpected server error'},500)
 def periodic_backups(stop, interval):
     while not stop.is_set():

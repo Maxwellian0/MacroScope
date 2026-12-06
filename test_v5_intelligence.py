@@ -36,7 +36,7 @@ class IntelligenceTests(StagingTests):
         self.assertEqual(self.req('/api/research?start=2023&end=2024&year=2024')[0],200)
         status,h,_=self.req('/api/action',{'action':'signup','name':'owner','password':'test-password-fixture'});self.assertEqual(status,200);cookie=h['Set-Cookie'].split(';')[0]
         with patch.dict('os.environ',{'MACROSCOPE_ADMIN_SETUP_KEY':'test-only-key-1234567890123456789012345'}):
-            self.assertEqual(self.req('/api/mod',{'action':'claim','key':'test-only-key-1234567890123456789012345'},cookie=cookie)[0],200)
+            status,h,_=self.req('/api/mod',{'action':'claim','key':'test-only-key-1234567890123456789012345'},cookie=cookie);self.assertEqual(status,200);cookie=h['Set-Cookie'].split(';')[0]
         self.assertEqual(self.req('/api/action',{'action':'post','title':'Research','body':'Test','topic':'Growth','region':'Global'},cookie=cookie)[0],200)
         s.init();s.init();d=json.loads(self.req('/api/mod',cookie=cookie)[2]);self.assertEqual(d['role'],'admin');self.assertEqual(d['counts']['Discussions'],1);self.assertEqual(len(d['sources']),19)
         self.assertEqual(self.req('/api/mod',auth=False)[0],401)

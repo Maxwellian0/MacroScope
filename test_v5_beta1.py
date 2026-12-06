@@ -43,7 +43,7 @@ class BetaTests(StagingTests):
         with patch.dict('os.environ',{'MACROSCOPE_ADMIN_SETUP_KEY':'test-only-key-1234567890123456789012345'}):
             status,h,_=self.req('/api/action',{'action':'signup','name':'owner','password':'test-password-fixture'});self.assertEqual(status,200)
             cookie=h['Set-Cookie'].split(';')[0]
-            self.assertEqual(self.req('/api/mod',{'action':'claim','key':'test-only-key-1234567890123456789012345'},cookie=cookie)[0],200)
+            status,h,_=self.req('/api/mod',{'action':'claim','key':'test-only-key-1234567890123456789012345'},cookie=cookie);self.assertEqual(status,200);cookie=h['Set-Cookie'].split(';')[0]
         s.init()
         self.assertEqual(json.loads(self.req('/api/mod',cookie=cookie)[2])['role'],'admin')
         self.assertEqual(self.req('/admin',cookie=cookie)[0],200)

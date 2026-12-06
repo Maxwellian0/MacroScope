@@ -1,0 +1,76 @@
+MacroScope v0.5-beta.5 — Security review and container remediation candidate
+Review branch: v0.5-beta5-review; base 0f8b71496a80336f7e5ba8df1a8652788dd5a5c0.
+No deployment, merge, live account or Railway configuration changes.
+
+CONTAINER REMEDIATION
+Beta.4 run 47703616236: both regression jobs passed (including real Redis),
+dependency audit passed, image built and non-root isolated smoke passed.
+Trivy: 47 HIGH OS package findings, zero CRITICAL and zero Python findings
+reported. These include repeated util-linux CVEs across multiple binaries
+and libraries, sqlite, ncurses, acl, systemd and perl-base. No fixed Debian
+package version listed in that report. Do not treat scanner exit 1 as an
+application runtime failure. The existing Debian image is not cleared.
+
+Candidate: official Python 3.13.18-alpine3.24, pinned published multiarch
+index digest bbc0290146ebe0a8b9a8ed07d3f2c7bdeb4d917fc93300a4e47490c8b5a11b48.
+Source: https://hub.docker.com/layers/library/python/3.13.18-alpine/images/sha256-7712cfd23e0501f5cb58faa5e6e0d515c9939bdbce866921799b31e696a1d13c
+Alpine stable support: https://www.alpinelinux.org/releases/
+Alpine package repository uses signed stable-branch updates; apk upgrade
+applies available fixes. The smaller image avoids many Debian-only packages;
+SQLite, TLS, musl, BusyBox and other libraries must still be scanned. The
+Alpine image has not been built locally. No promise of zero findings. Keep
+all pinned Python dependencies, wheel-only installation and pip check; do
+not introduce a compiler or unsafe package fallback. Keep UID/GID 10001,
+private /data, app code owned by root and runtime pip/ensurepip removed.
+No Trivy exclusions or severity threshold changes; scan runs even if the
+post-build runtime tests fail (unless cancelled), so we get the report.
+CI adds both credential configurations running inside the Alpine image with
+read-only root and test-source bind mount, network none, cap-drop ALL,
+no-new-privileges and temporary writable /tmp. Real Redis remains tested in
+host-runner regression jobs, intentionally unavailable in isolated image.
+Smoke verifies UID/GID, SQLite integrity, backup integrity, Fernet roundtrip,
+CA trust store availability, staging 401 and health 200. Logs runtime
+SQLite/TLS version and image ID. These are CI configurations, not locally
+verified Alpine results. Live outbound TLS and provider calls still need
+acceptance. Rebuilds may differ because apk upgrades move; scan the exact
+release artifact and record digest before approving deployment.
+If the strict Alpine scan still fails, inspect each finding, apply fixed
+packages or evaluate another supported base; document unresolved applicability
+with a security reviewer. Never hide unfixed findings simply to turn CI green.
+
+APPLICATION HARDENING
+- Role change or suspension invalidates all affected sessions and pending
+  recovery/MFA enrollment challenges; initial administrator claim issues a
+  fresh session. No role or account deletion migration.
+- New usernames cannot collide case-insensitively; existing case variants
+  keep exact-case login and ownership. No rewriting historical names.
+- Strict JSON UTF-8 decoding rejects duplicate keys, nonfinite values,
+  unpaired surrogate/NUL strings and nesting beyond 32; validates prefs.
+- Sentiment endpoint returns cohort totals, not individual submissions,
+  suppresses groups under five; personal export retains own submissions.
+  Repeated aggregate differencing may still reveal changes; not anonymous.
+- CSP blocks framing, plugins, external scripts/connections and base URL
+  changes; admin/research use hashes for bundled inline scripts. Homepage
+  retains unsafe-inline for existing event handlers, so strict CSP and
+  full browser XSS review remain pending. Browser rehearsal attempted but
+  Chromium was blocked by administrator policy (ERR_BLOCKED_BY_ADMINISTRATOR).
+- Existing API auth and privacy/moderation controls tested with synthetic
+  requests, including cross-account export, role bypass, invalid origin,
+  SQL-shaped invalid username, invalid JSON and session revocation.
+  Tests cover these cases only; not an exhaustive penetration test.
+- Changes preserve database schema and no live data is accessed. Tests and
+  frontend sentiment view updated for intended response/role changes.
+
+RELEASE BLOCKERS
+1. Alpine build, runtime tests, full strict Trivy scan, exact dependency pins.
+2. Independent security review and browser acceptance; strict homepage CSP,
+   privileged MFA enforcement/recovery policy, breached-password checks,
+   anti-abuse, log monitoring, privacy and backup erasure workflow.
+3. Fresh encrypted backup, isolated restore rehearsal, controlled Railway
+   volume ownership check and migration if necessary. Do not chown live DB.
+4. Private staging email/MFA tests with disposable accounts; do not enroll
+   sole admin first. Keep MFA key stable; no downgrade after enrollment.
+5. Representative load test, private Redis configuration and monitoring;
+   keep single replica with SQLite. Current mode only local/private staging.
+6. Legal/operator review, public-mode implementation and release approval.
+No production approval. No live or public penetration testing performed.

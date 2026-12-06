@@ -51,6 +51,11 @@ def audit(c,user,action,value,reason):
     c.execute('INSERT INTO mod_audit(actor,action,target,reason,created) VALUES(?,?,?,?,?)',(user,action,value,reason,now()))
 
 
+def invalidate_authority(c,name):
+    # Never let a previously issued session or recovery challenge inherit a new role.
+    for table in ('sessions','account_challenges','account_mfa_pending'):
+        c.execute(f'DELETE FROM {table} WHERE name=?',(name,))
+
 def action(c,user,d):
     # Caller holds a write transaction. Authorization is checked for every action.
     r=role(c,user);a=d.get('action')
@@ -59,6 +64,7 @@ def action(c,user,d):
         key=d.get('key');expected=os.getenv('MACROSCOPE_ADMIN_SETUP_KEY','')
         if not claim_available(c) or not isinstance(key,str) or len(key)>256 or not hmac.compare_digest(key.encode(),expected.encode()):raise PermissionError('Administrator setup is unavailable or the key is incorrect')
         c.execute("INSERT INTO member_control(name,role) VALUES(?,'admin') ON CONFLICT(name) DO UPDATE SET role='admin'",(user,))
+        invalidate_authority(c,user)
         audit(c,user,a,user,'Initial owner setup');return
     if a=='report':
         kind=d.get('kind');value=target(c,kind,d.get('target'));reason=text(d,'reason',1000)
@@ -85,8 +91,10 @@ def action(c,user,d):
         if value==user or role(c,value)=='admin':raise PermissionError('Cannot modify the owner account')
         if a in ('suspend','reinstate'):
             c.execute('INSERT INTO member_control(name,suspended) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET suspended=excluded.suspended',(value,int(a=='suspend')))
-            if a=='suspend':c.execute('DELETE FROM sessions WHERE name=?',(value,))
-        else:c.execute('INSERT INTO member_control(name,role) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET role=excluded.role',(value,'moderator' if a=='promote' else 'member'))
+            if a=='suspend':invalidate_authority(c,value)
+        else:
+            c.execute('INSERT INTO member_control(name,role) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET role=excluded.role',(value,'moderator' if a=='promote' else 'member'))
+            invalidate_authority(c,value)
     elif a in ('announce','clear_announcement'):
         if r!='admin':raise PermissionError('Administrator access required')
         value='platform';body=text(d,'body',2000) if a=='announce' else ''
