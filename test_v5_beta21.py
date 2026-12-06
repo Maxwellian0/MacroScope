@@ -40,6 +40,18 @@ class RecoveryTests(base.StagingTests):
         self.assertEqual(self.security('reset_finish',name='fixture',code=token,new_password=self.new)[0],200)
         self.assertIsNone(self.account(cookie)['user']);self.assertEqual(self.login()[0],401);self.assertEqual(self.login(password=self.new)[0],200)
         self.assertEqual(self.security('reset_finish',name='fixture',code=token,new_password=self.pw)[0],400)
+    def test_reset_cooldown_preserves_recent_code(self):
+        cookie=self.signup();self.verify_email(cookie)
+        first=self.security('reset_start',name='fixture');code=self.mail.messages[-1][2]
+        again=self.security('reset_start',name='fixture')
+        self.assertEqual(first[2],again[2]);self.assertEqual(len(self.mail.messages),2)
+        self.assertEqual(self.security('reset_finish',name='fixture',code=code,new_password=self.new)[0],200)
+    def test_reset_cooldown_allows_later_request(self):
+        cookie=self.signup();self.verify_email(cookie)
+        self.security('reset_start',name='fixture');first=self.mail.messages[-1][2]
+        with s.transaction() as c:c.execute("UPDATE account_challenges SET expires=? WHERE purpose='reset'",(time.time()+830,))
+        self.security('reset_start',name='fixture');self.assertEqual(len(self.mail.messages),3)
+        self.assertNotEqual(first,self.mail.messages[-1][2])
     def test_privileged_recovery_uniform(self):
         cookie=self.admin();self.verify_email(cookie)
         results=[self.security('reset_start',name=name) for name in ('fixture','unknown')]

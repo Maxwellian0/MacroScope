@@ -1,0 +1,46 @@
+MacroScope beta.2.1 pre-deployment review correction (6 Dec 2026)
+Base review commit e766604238e12cb931a4c00eee67804eac422767.
+This patch is for v0.5-beta2.1-review only. DO NOT merge or deploy yet.
+All nine original patch files match the GitHub blob hashes. GitHub run
+47695314150 passed 80 tests in each credential mode with cryptography 46.0.4,
+cffi 2.1.1, pycparser 3.12, plus original backend and JS syntax checks.
+
+Blocker: cryptography 46.0.4 is affected by published security advisories,
+including CVE-2026-26007, CVE-2026-39892, GHSA-537c-gmf6-5ccf and
+CVE-2026-69247. The proposed pin is 51.0.1 (PyPI 4 Dec 2026), not yet
+installed/tested in this restricted local environment. Transitive versions
+are explicitly pinned to those resolved by original CI. New CI scans pinned
+requirements with pip-audit, builds a disposable image, and checks private
+staging gate, health, empty MFA table, database and backup integrity with a
+network-isolated container and temporary data filesystem. No real keys or
+Railway volumes are used. A passed Python audit is not an OS/image audit;
+base image digest, OS CVEs and supply-chain review remain outstanding.
+
+Application patch: repeated reset requests within 60 seconds retain the
+previous challenge rather than invalidating it. This is persisted in SQLite
+and does not reveal account eligibility in the response body. After cooldown
+users can request a replacement. This mitigates but does not eliminate abuse.
+Closed dialogs clear their contents, including setup keys, passwords and
+recovery codes; browser behavior still requires acceptance testing. Two new
+HTTP tests check immediate and later repeat requests. Local targeted suite
+passed 13 tests per mode with installed cryptography 46.0.4. Original backend
+checks and JS syntax, workflow YAML, smoke shell and Python syntax passed.
+Full patched CI with the new library, actual Docker build and audit must pass.
+
+Deployment gates: confirm exact review revision, both regression jobs and
+new dependency-and-container job, full image vulnerability review, fresh
+independent encrypted SQLite backup and restore rehearsal, then private
+staging deploy with existing volume and MACROSCOPE_CREDENTIAL_UPGRADE=1.
+Keep existing admin setup key disabled. Configure provider/key only after
+approval; API key and sender must be set together; use restricted test sender
+only for own email, then verified sender domain for general users. Generate
+stable Fernet key locally and store in Railway and independent password
+manager; no secrets in Git/chat. Do not enroll sole administrator first;
+use a disposable moderator account. Never downgrade to beta.2 after MFA
+is enrolled, since it would not enforce the second factor. Forward fix.
+
+Remaining risks: process-local throttling and reset timing differences,
+volatile mail queue and failed-delivery retry, no mandatory MFA, no privileged
+lost-password recovery procedure, no email change alerts, no security event
+history, no independent penetration test, no real provider/browser testing.
+No live Railway changes made. Source patch not committed by assistant.

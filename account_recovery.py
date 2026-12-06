@@ -173,8 +173,13 @@ def handle(c,user,d,mail,box):
         if action=='reset_start':
             delivery=None
             if eligible:
-                code=issue(c,name,'reset',row['email'],row['hash'],900)
-                delivery=(row['email'],'reset',code)
+                # Keep a recently issued reset code valid during repeated requests.
+                # Persist the cooldown in SQLite so a restart does not bypass it.
+                pending=c.execute('SELECT email,credential,expires FROM account_challenges WHERE name=? AND purpose=?',(name,'reset')).fetchone()
+                recent=(pending is not None and pending['email']==row['email'] and pending['credential']==digest(row['hash']) and pending['expires']>time.time()+840)
+                if not recent:
+                    code=issue(c,name,'reset',row['email'],row['hash'],900)
+                    delivery=(row['email'],'reset',code)
             return {'message':GENERIC},delivery,False
         if not eligible:raise ValueError('Invalid or expired code.')
         proof=challenge(c,name,'reset',d.get('code'),row['hash'])
