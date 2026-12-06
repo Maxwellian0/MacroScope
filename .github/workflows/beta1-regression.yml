@@ -20,7 +20,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
-      - run: pip install -r requirements.txt
+      - run: "pip install --only-binary=:all: -r requirements.txt"
       - run: python test_v4_backend.py
       - run: python -m unittest -v test_v5_staging test_v5_moderation test_v5_intelligence test_v5_collection_fix test_v5_beta1 test_v5_credential_lab test_v5_beta2 test_v5_beta21
       - name: Check HTML script syntax
@@ -31,4 +31,55 @@ jobs:
               for script in re.findall(r'<script(?:\s[^>]*)?>(.*?)</script>',pathlib.Path(name).read_text(),re.S):
                   with tempfile.NamedTemporaryFile(suffix='.js',mode='w') as f:
                       f.write(script);f.flush();subprocess.run(['node','--check',f.name],check=True)
+          PY
+  dependency-and-container:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Audit pinned application dependencies
+        run: |
+          python -m pip install pip-audit
+          python -m pip_audit -r requirements.txt --strict
+      - name: Build disposable image
+        run: docker build --pull -t macroscope-review:ci .
+      - name: Private staging smoke test (no real volume or email)
+        run: |
+          set -eu
+          docker run -d --name macroscope-review-ci --network none --tmpfs /data \
+            -e MACROSCOPE_MODE=staging -e MACROSCOPE_DATA_DIR=/data \
+            -e MACROSCOPE_STAGING_PASSWORD=synthetic-ci-only-password-123456 \
+            -e MACROSCOPE_ORIGIN=https://staging.example.test \
+            -e MACROSCOPE_CREDENTIAL_UPGRADE=1 -e PORT=8080 macroscope-review:ci
+          trap 'docker logs macroscope-review-ci; docker rm -f macroscope-review-ci' EXIT
+          docker exec -i macroscope-review-ci python - <<'PY'
+          import time, urllib.request, urllib.error, pathlib, sqlite3
+          url = 'http://127.0.0.1:8080'
+          for attempt in range(40):
+              try:
+                  with urllib.request.urlopen(url+'/healthz', timeout=2) as response:
+                      assert response.status == 200
+                  break
+              except (OSError, AssertionError):
+                  time.sleep(1)
+          else:
+              raise RuntimeError('Healthcheck failed')
+          try:
+              urllib.request.urlopen(url+'/', timeout=3)
+          except urllib.error.HTTPError as error:
+              assert error.code == 401
+          else:
+              raise RuntimeError('Private staging protection not enforced')
+          p = pathlib.Path('/data')
+          with sqlite3.connect(p/'macroscope.db') as c:
+              assert c.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
+              assert c.execute('SELECT COUNT(*) FROM account_mfa').fetchone()[0] == 0
+          backups = list((p/'backups').glob('macroscope-*.db'))
+          assert backups
+          with sqlite3.connect(backups[0].as_uri()+'?mode=ro', uri=True) as c:
+              assert c.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
+          print('Private staging smoke test passed')
           PY
