@@ -14,6 +14,13 @@ import server as s
 from launch_config import settings, backup_database
 
 
+class ResponseHeaders(dict):
+    # HTTP header field names are case-insensitive; ASGI emits lower-case names.
+    def __init__(self, pairs):super().__init__((k.lower(),v) for k,v in pairs)
+    def __getitem__(self,key):return super().__getitem__(key.lower())
+    def __contains__(self,key):return super().__contains__(key.lower())
+    def get(self,key,default=None):return super().get(key.lower(),default)
+
 class StagingTests(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
@@ -27,9 +34,13 @@ class StagingTests(unittest.TestCase):
         self.patcher=patch.multiple(s,MODE=mode,DB=db,STAGING_PASSWORD=pw,ORIGIN=origin,CREDENTIAL_UPGRADE=os.getenv("MACROSCOPE_TEST_UPGRADE")=="1",LIMITS=s.sec.Limits())
         self.patcher.start();self.addCleanup(self.patcher.stop)
         s.init()
-        self.httpd=ThreadingHTTPServer(('127.0.0.1',0),s.Handler)
+        if os.getenv('MACROSCOPE_TEST_ASGI')=='1':
+            from asgi_test_support import TestServer
+            self.httpd=TestServer(('127.0.0.1',0),s.Handler)
+        else:self.httpd=ThreadingHTTPServer(('127.0.0.1',0),s.Handler)
         self.thread=threading.Thread(target=self.httpd.serve_forever,daemon=True);self.thread.start()
         self.addCleanup(self.httpd.server_close);self.addCleanup(self.httpd.shutdown)
+        if hasattr(self.httpd,'ready'):self.httpd.ready()
         self.basic='Basic '+base64.b64encode(('staging:'+self.password).encode()).decode()
 
     def req(self,path,body=None,auth=True,origin=True,cookie=None):
@@ -41,7 +52,7 @@ class StagingTests(unittest.TestCase):
         c=HTTPConnection('127.0.0.1',self.httpd.server_port,timeout=5)
         try:
             c.request('GET' if body is None else 'POST',path,None if body is None else json.dumps(body),headers)
-            r=c.getresponse();raw=r.read();return r.status,dict(r.getheaders()),raw
+            r=c.getresponse();raw=r.read();return r.status,ResponseHeaders(r.getheaders()),raw
         finally:c.close()
 
     def test_gate_and_health(self):

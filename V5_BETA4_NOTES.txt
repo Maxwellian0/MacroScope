@@ -1,0 +1,79 @@
+MacroScope v0.5-beta.4 — Infrastructure and Performance
+Review candidate only. Base commit 40bbed0d2778497edc05100542bf811bdd84210d
+(v0.5-beta3-review). All local base files matched the GitHub blob hashes.
+Branch v0.5-beta4-review. Do not merge, deploy, configure secrets or change
+Railway storage ownership until all outstanding gates have been addressed.
+
+Production transport: Uvicorn + a bounded ASGI HTTP adapter delegates to the
+same Handler application routes. The older ThreadingHTTPServer is available
+only with MACROSCOPE_HTTP_ENGINE=legacy in local mode. Default asgi.
+Single process; MACROSCOPE_REQUEST_WORKERS defaults to 8 (range 2–16).
+One background collector and backup scheduler. Do not increase replicas while
+SQLite and the in-process email queue/collector are used. The ASGI layer
+limits request body to 64 KiB, target to 8 KiB, application headers to 16 KiB,
+body receive time to 10 seconds, and active application work to worker count.
+Overload returns 503; queued/abandoned thread work retains its slot until
+completion. GET and POST only, no WebSocket, proxy header trust or access logs.
+Reject duplicate sensitive headers and unsupported transfer encoding; HTTP
+response field names are case insensitive. Long GET/API operations and full
+community state responses still require future pagination/load testing.
+The transport is not a complete security audit or capacity guarantee.
+
+Resource controls: coalesced cache retains at most 64 entries with maximum
+512 KiB of serialized JSON per cached item. Larger results still returned
+but not cached. This is not an exact memory ceiling. Outbound source fetches
+are bounded by eight shared slots and a five-million-byte response limit;
+content is not silently truncated. Resource pressure can increase 503s and
+stale-data fallback. Existing collection retry and snapshot policies retained.
+
+Shared rate limiter: local default retains existing process-local quotas.
+Set MACROSCOPE_RATE_BACKEND=redis plus MACROSCOPE_REDIS_URL only after a
+private authenticated Redis service is provisioned and separately reviewed.
+No public Redis endpoint. Plain redis:// allowed for loopback/private Railway
+hostnames; rediss:// requires TLS certificate and hostname validation.
+No URL query overrides; DB 0 only; use a dedicated service. Configure a unique
+MACROSCOPE_RATE_NAMESPACE per environment. Keys are hashed identifiers with
+expiry; this is pseudonymisation, not anonymisation. Atomic Lua fixed-window
+quotas. 1s connection/read timeout, no application fallback if Redis fails,
+startup checks ping and script execution. Dedicated service should be set to
+noeviction and monitored; Redis restart/eviction can reset quotas. Redis outage
+returns 503 for protected writes. Real Redis CI uses a disposable service;
+local mock tests do not establish network integration. Do not share Redis URL.
+No new application database schema or destructive changes in this increment.
+
+Container: retain prior reviewed Debian Python base digest, apply available
+apt security updates, build wheels separately, install binaries and remove
+unused pip/setuptools/wheel/ensurepip from runtime. BuildKit needed for
+wheel mount. Non-root UID/GID 10001. App files remain owned by root, read-only
+to application user. CI uses temporary data, network none, cap-drop ALL and
+no-new-privileges. Full image scan remains strict (HIGH and CRITICAL, including
+unfixed). Previous beta.3 scan reported 54 HIGH OS findings and 5 HIGH Python
+findings, no CRITICAL. Updated image build/scan not available locally. No claim
+of eliminating those findings; unfixed Debian packages may remain. The apt
+upgrade is a moving package input; record final image digest and scan exact
+release artifact. New pinned candidate dependencies uvicorn 0.55.0, h11
+0.16.0, click 8.5.1 and redis 8.2.0 require CI installation and audit.
+Local tests used installed uvicorn 0.48.0, click 8.1.8, h11 0.16.0 and
+cryptography 46.0.4. The latter is NOT the deployment pin. No real Redis or
+Docker in local environment. No real email was sent.
+
+Volume safety: do not simply deploy a non-root image onto a root-owned volume.
+Verify file/directory ownership, WAL/SHM, backups and free space first. Obtain
+fresh independent encrypted database backup; rehearse on isolated copy. Plan
+an explicitly approved ownership change during a controlled stop if needed,
+limited to the expected application data files, preserving private permissions.
+Do not chown a live SQLite database or reset the volume. If permissions are
+wrong, startup fails rather than creating a replacement database. A local
+synthetic fixture with root-only permissions refused non-root startup, then
+UID 10001 started after changing ONLY disposable fixture ownership; existing
+admin role, session, post, DB and snapshot integrity verified. Live Railway
+mount ownership and platform capability settings still need verification.
+
+Release gates: CI both credential modes using ASGI, real Redis shared counter
+and expiry, dependency audit, non-root Docker smoke, strict image scan,
+review unresolved CVEs, test actual volume permissions on isolated copy,
+load tests with representative data and hardware, confirm backups and privacy
+retention/recovery procedures, resolve outstanding beta.2.1/Beta.3 legal and
+browser acceptance. Preserve MACROSCOPE_MODE=staging and credential upgrade=1;
+keep self-service erasure disabled until approved. No live changes made.
+Never downgrade to a version that cannot enforce enrolled MFA or privacy rules.

@@ -14,6 +14,7 @@ import site_pages as site
 import account_security as sec
 import account_recovery as recovery
 import privacy
+import infrastructure as infra
 from contextlib import contextmanager
 ROOT=Path(__file__).resolve().parent
 DB=ROOT/'macroscope.db'
@@ -26,6 +27,10 @@ MFA_BOX=None
 SELF_SERVICE_ERASURE=False
 LIMITS=sec.Limits()
 CACHE={}
+CACHE_GUARD=threading.Lock()
+CACHE_MAX_ENTRIES=64
+CACHE_MAX_ITEM_BYTES=512*1024
+UPSTREAM_SLOTS=threading.BoundedSemaphore(8)
 CACHE_LOCKS=tuple(threading.RLock() for _ in range(64))
 TOPICS=['Growth','Inflation','Interest rates','Labour','Technology & AI','Real estate','Trade','Public debt','Energy','Financial markets']
 REGIONS=['Global','United Kingdom','United States','Euro area','China','India','Japan','Canada','Brazil','Australia','South Africa','Germany','France','Mexico','Indonesia','Nigeria','Saudi Arabia','South Korea','Italy','Spain']
@@ -71,15 +76,30 @@ def init():
 
 def request(url, timeout=8):
     req=urllib.request.Request(url,headers={'User-Agent':'MacroScopePrototype/1.0 (economic research dashboard)'})
-    with urllib.request.urlopen(req,timeout=timeout) as r: return r.read(5_000_000)
+    if not UPSTREAM_SLOTS.acquire(timeout=2):raise TimeoutError('Upstream concurrency budget exhausted')
+    try:
+        with urllib.request.urlopen(req,timeout=timeout) as r:
+            raw=r.read(5_000_001)
+            if len(raw)>5_000_000:raise ValueError('Upstream response exceeds size limit')
+            return raw
+    finally:UPSTREAM_SLOTS.release()
 
 def cached(key,fn,ttl=1800):
-    # Coalesce concurrent refreshes of the same key; preserve stale fallback semantics.
+    # Coalesce refreshes and bound retained entries; never truncate a response.
     with CACHE_LOCKS[hash(key)%len(CACHE_LOCKS)]:
-        old=CACHE.get(key)
+        with CACHE_GUARD:
+            old=CACHE.get(key)
+            if old:
+                CACHE.pop(key);CACHE[key]=old
         if old and time.time()-old[0]<ttl: return old[1]
         try:
-            data=fn();CACHE[key]=(time.time(),data);return data
+            data=fn()
+            size=len(json.dumps(data,ensure_ascii=False).encode())
+            if size<=CACHE_MAX_ITEM_BYTES:
+                with CACHE_GUARD:
+                    CACHE.pop(key,None);CACHE[key]=(time.time(),data)
+                    while len(CACHE)>CACHE_MAX_ENTRIES:del CACHE[next(iter(CACHE))]
+            return data
         except Exception:
             if old: return {**old[1],'stale':True}
             raise
@@ -529,6 +549,7 @@ class Handler(BaseHTTPRequestHandler):
                     c.execute('INSERT INTO forecasts VALUES(?,?,?,?,?) ON CONFLICT(question,author) DO UPDATE SET probability=excluded.probability,reasoning=excluded.reasoning,updated=excluded.updated',(question,user,prob,txt('reasoning',2000),now()))
                 else:raise ValueError('Unknown action')
                 c.commit();self.sendjson(state(c,user),cookie=cookie)
+        except infra.RateBackendUnavailable:self.sendjson({'error':'Rate-limit service unavailable; retry later.'},503)
         except PermissionError as e:self.sendjson({'error':str(e)},403)
         except (ValueError,KeyError,TypeError) as e:self.sendjson({'error':str(e)},400)
         except Exception:self.sendjson({'error':'Unexpected server error'},500)
@@ -559,6 +580,12 @@ if __name__=='__main__':
     erase_flag=os.getenv('MACROSCOPE_SELF_SERVICE_ERASURE','0')
     if erase_flag not in ('0','1'):p.error('MACROSCOPE_SELF_SERVICE_ERASURE must be 0 or 1')
     SELF_SERVICE_ERASURE=erase_flag=='1'
+    engine=os.getenv('MACROSCOPE_HTTP_ENGINE','asgi')
+    if engine not in ('asgi','legacy') or (engine=='legacy' and MODE=='staging'):p.error('Use ASGI in staging; legacy is local only')
+    try:
+        workers=infra.worker_count(os.environ)
+        if not args.resolve:LIMITS=infra.configure_limits(LIMITS,os.environ)
+    except ValueError as e:p.error(str(e))
     init()
     if not args.resolve:
         with transaction() as c:MAIL,MFA_BOX=recovery.configure(c)
@@ -574,7 +601,9 @@ if __name__=='__main__':
         if MODE=='staging':
             threading.Thread(target=periodic_backups,args=(stop,86400),daemon=True).start()
             threading.Thread(target=econ.collect,args=(stop,conn,lambda url:request(url,timeout=20),news,ons_releases,archive_store),daemon=True).start()
-        print(f'MacroScope {MODE}: listening on {host}:{args.port}',flush=True)
+        print(f'MacroScope {MODE}: starting {engine} on {host}:{args.port}',flush=True)
         try:
-            with ThreadingHTTPServer((host,args.port),Handler) as httpd:httpd.serve_forever()
+            if engine=='asgi':infra.serve(Handler,host,args.port,workers)
+            else:
+                with ThreadingHTTPServer((host,args.port),Handler) as httpd:httpd.serve_forever()
         finally:stop.set()

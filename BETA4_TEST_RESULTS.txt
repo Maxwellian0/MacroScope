@@ -1,0 +1,29 @@
+Final local tests, exact beta.4 source, synthetic databases and loopback only.
+MACROSCOPE_TEST_ASGI=1; Python 3.13.5, uvicorn 0.48.0, h11 0.16.0,
+click 8.1.8, cryptography 46.0.4 (locally installed versions, not candidate pins).
+
+Credential mode 0: 107 run, 106 passed, 1 intentionally skipped (real Redis).
+Elapsed 29.063 s. Loopback: 60/60 HTTP 200, 4 concurrent clients, 0.061 s,
+p95 5.9 ms, reported 982.5 req/s.
+Credential mode 1: 107 run, 106 passed, 1 intentionally skipped (real Redis).
+Elapsed 31.312 s. Loopback: 60/60 HTTP 200, 4 concurrent clients, 0.055 s,
+p95 5.3 ms, reported 1089.8 req/s.
+Both completed with exit status 0. 212 passed, 2 intentional skips in total.
+These are small synthetic read bursts, not production throughput estimates.
+
+Legacy local transport targeted smoke, mode 1: 13 run, 12 passed, 1 intentional
+real Redis skip; 2.321 s. Original test_v4_backend.py passed; optional device
+storage JS assertions passed; index/admin/research JS syntax passed; Python
+compilation and CI YAML structural parsing passed. Strict scan retained.
+Existing unittest suite emitted SQLite ResourceWarnings (including fixture
+connections); investigate and instrument resource usage under real load.
+
+Non-root fixture rehearsal: inaccessible synthetic root-owned directory
+rejected before startup; after changing ownership of disposable fixture only,
+UID/GID 10001 successfully started ASGI in private staging, healthz 200,
+unauthenticated homepage 401, existing session/admin/post preserved, SQLite
+integrity and all snapshot integrity checks passed. No live volume used.
+
+Outstanding: real Redis (CI service test configured), fresh candidate library
+installation, pip-audit, Docker build, non-root container smoke and Trivy scan,
+Railway actual permissions and representative load/soak testing. No deployment.
