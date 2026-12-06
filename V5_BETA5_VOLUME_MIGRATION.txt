@@ -1,0 +1,71 @@
+MacroScope v0.5-beta.5 — controlled volume migration review
+Base commit: ed7c9324b4028a8b82835912b1bebd0b8bae77cc
+Target review branch: v0.5-beta5-volume-review (NOT connected to Railway)
+
+DO NOT DEPLOY OR CHANGE RAILWAY VARIABLES UNTIL APPROVED.
+
+Changed/new files:
+  Dockerfile (copy startup wrapper, default CMD now calls wrapper; USER remains 10001:10001)
+  volume_startup.py
+  test_v5_volume_migration.py
+  test_v5_volume_container.py
+  .github/workflows/beta1-regression.yml (edit actual nested workflow, not root duplicate)
+  V5_BETA5_VOLUME_MIGRATION.txt
+  VOLUME_MIGRATION_TEST_RESULTS.txt
+
+Preconditions: fresh independently encrypted and tested backup; passing offline migration
+rehearsal; same live volume /data; single replica; no simultaneous writer; admin setup disabled;
+private staging password and HTTPS origin unchanged; credential upgrade stays 1; no email/MFA
+or Redis enablement during first migration. Railway mounts volumes at container start, not
+pre-deploy. The platform documents exclusive volume deployment and brief downtime.
+https://docs.railway.com/volumes/reference
+https://docs.railway.com/volumes
+https://docs.railway.com/variables/reference
+
+Design: root bootstrap is available only with explicit flag MACROSCOPE_VOLUME_MIGRATION=1,
+actual mounted /data, Railway-provided environment ID, staging settings, active administrator,
+existing DB with expected schema, and credential upgrade enabled. Reject missing/corrupt DB,
+unexpected owners/links/types and unknown backup entries. Never recursively chown /data.
+Capture and integrity-check pre-ownership snapshot including committed WAL. Preserve existing
+backup bytes, transfer only named DB, recognized SQLite sidecars, known snapshot files and
+backup/data directories to 10001:10001 (files 0600, directories 0700). Leave unrelated files alone.
+Drop supplementary groups, all real/effective/saved root UID/GID and Linux capabilities; enforce
+no_new_privs; validate database and SQLite write lock as non-root; exec fixed server.py command.
+No root HTTP listener. Repeat bootstrap is idempotent when all ownership/modes already correct.
+Missing/corrupt data or backup failure fails closed. A mid-chown failure can leave partial
+ownership; inspect and repeat the approved bootstrap, don't manually delete SQLite WAL files.
+The special pre-ownership snapshot is separate from rolling seven ordinary backup copies;
+review/remove it under the retention procedure only after verified recovery readiness.
+
+GitHub review: upload files only to new isolated review branch based on exact base commit.
+Existing full regression in both credential modes, real Redis, existing non-root smoke and strict
+Trivy scan remain required. New CI runs 14 Linux tests in image and a root-owned /data tmpfs
+container startup with synthetic beta.2 records, checks actual PID1 UID/GID, capabilities,
+no_new_privs, 401 staging gate, old active session, admin login, post creation, preserved
+observations, new auth/privacy tables and integrity-checked pre-ownership snapshot.
+Local tests ran with Python 3.13.5 and local dependencies (not exact Alpine build).
+Docker not available in local sandbox; mounted-container CI and updated image scan are pending.
+
+Only after successful CI and separate approval:
+1. Confirm live release, fresh backup and unchanged volume attachment; agree maintenance window.
+2. Stage candidate source branch (or coordinate immutable approved commit deployment) and both
+   RAILWAY_RUN_UID=0 and MACROSCOPE_VOLUME_MIGRATION=1 in a single controlled change, ensuring
+   no custom start command bypasses the wrapper. Do not set these separately on the old code.
+   Retain MACROSCOPE_MODE=staging, exact HTTPS origin, existing staging password,
+   MACROSCOPE_CREDENTIAL_UPGRADE=1, empty admin setup key. Keep recovery/MFA/Redis disabled.
+   Verify the actual review head matches CI-tested commit. No automatic promotion.
+3. Deploy only after approval, keeping same volume, single replica and health check /healthz.
+   Check logs for pre-ownership snapshot and startup verified UID/GID 10001, actual process
+   identity and zero effective/permitted/ambient capabilities, volume modes, integrity, existing
+   admin access and data. Verify unauthorized requests return 401, and normal user login and
+   creation of disposable test content work. Never print credentials or private DB rows.
+4. After successful acceptance, plan second controlled redeployment removing both temporary
+   variables (normal Docker USER 10001:10001); recheck volume ownership and app identity. If
+   Railway remount resets permissions, do not force ordinary root server; reassess startup.
+5. If startup fails, don't blindly restore older backup or downgrade. Inspect logs, mount,
+   ownership, snapshot and credential state. A prior encrypted backup might omit writes after
+   it was created. Recovery must be separately approved and use a tested compatible revision.
+   No rollback below beta.2 after credential migration, or below MFA-aware version after MFA
+   enrolment. Never reenable administrator setup or overwrite existing volume blindly.
+6. Only after initial staging acceptance configure Resend, MFA and (if approved) private Redis
+   separately, then re-run acceptance and verify backups.

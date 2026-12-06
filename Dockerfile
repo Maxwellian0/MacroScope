@@ -17,7 +17,7 @@ RUN --mount=type=bind,from=wheels,source=/wheels,target=/wheels,ro \
     && python -m pip check \
     && python -m pip uninstall -y setuptools wheel pip \
     && rm -rf /usr/local/lib/python3.13/ensurepip
-COPY security_review.py infrastructure.py privacy.py account_recovery.py server.py launch_config.py moderation.py intelligence.py account_security.py site_pages.py policies.html favicon.svg research.html admin.html index.html archive_seed.json production_snapshot.json ./
+COPY volume_startup.py security_review.py infrastructure.py privacy.py account_recovery.py server.py launch_config.py moderation.py intelligence.py account_security.py site_pages.py policies.html favicon.svg research.html admin.html index.html archive_seed.json production_snapshot.json ./
 RUN mkdir -p /data && chown 10001:10001 /data && chmod 0700 /data
 USER 10001:10001
-CMD ["python", "server.py"]
+CMD ["python", "volume_startup.py"]

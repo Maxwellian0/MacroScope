@@ -1,0 +1,32 @@
+Local Linux test results
+Python: Python 3.13.5
+SQLite: 3.46.1
+cryptography: 46.0.4
+uvicorn: 0.48.0
+
+Final test run:
+test_backup_directory_symlink (test_v5_volume_migration.OwnershipTests.test_backup_directory_symlink) ... ok
+test_backup_failure_does_not_change_owner (test_v5_volume_migration.OwnershipTests.test_backup_failure_does_not_change_owner) ... ok
+test_backup_hardlink (test_v5_volume_migration.OwnershipTests.test_backup_hardlink) ... ok
+test_committed_wal_rows_preserved (test_v5_volume_migration.OwnershipTests.test_committed_wal_rows_preserved) ... Verified pre-ownership snapshot created: pre-ownership-20261206T223128364117Z.db
+ok
+test_corrupt_database (test_v5_volume_migration.OwnershipTests.test_corrupt_database) ... ok
+test_database_symlink (test_v5_volume_migration.OwnershipTests.test_database_symlink) ... ok
+test_full_beta2_schema_admin_and_staging_http_after_drop (test_v5_volume_migration.OwnershipTests.test_full_beta2_schema_admin_and_staging_http_after_drop) ... Seeded synthetic root-owned beta.2 fixture
+Verified pre-ownership snapshot created: pre-ownership-20261206T223128516616Z.db
+ok
+test_migration_preserves_records_and_drops_privileges (test_v5_volume_migration.OwnershipTests.test_migration_preserves_records_and_drops_privileges) ... Verified pre-ownership snapshot created: pre-ownership-20261206T223129701819Z.db
+ok
+test_missing_admin (test_v5_volume_migration.OwnershipTests.test_missing_admin) ... ok
+test_missing_database (test_v5_volume_migration.OwnershipTests.test_missing_database) ... ok
+test_root_without_opt_in_refuses (test_v5_volume_migration.OwnershipTests.test_root_without_opt_in_refuses) ... ok
+test_root_without_real_mount_refuses (test_v5_volume_migration.OwnershipTests.test_root_without_real_mount_refuses) ... ok
+test_unknown_backup_entry (test_v5_volume_migration.OwnershipTests.test_unknown_backup_entry) ... ok
+test_wrong_schema (test_v5_volume_migration.OwnershipTests.test_wrong_schema) ... ok
+
+----------------------------------------------------------------------
+Ran 14 tests in 4.216s
+
+OK
+
+Docker unavailable: actual mounted-container smoke and refreshed strict scan not run here.
