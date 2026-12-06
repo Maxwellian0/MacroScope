@@ -1,0 +1,13 @@
+Local completed regression results (disposable DBs and fake delivery):
+Credential upgrade disabled:
+  Existing core 41 tests: OK (19.909s)
+  Existing security 28 tests: OK (12.461s)
+  New recovery/MFA module 11 tests: OK (9.381s)
+Credential upgrade enabled:
+  Existing core 41 tests: OK (20.516s)
+  Existing security 28 tests: OK (13.009s)
+  New recovery/MFA module 11 tests: OK (9.585s)
+Total: 80 test executions per mode, 160 across modes (shared cases, not unique).
+Original backend script: passed. Inline JS node --check for index/admin/research: passed.
+Combined invocation was interrupted by tool execution limits; final results were
+obtained in three completed batches per mode. No claim of live provider or Docker tests.

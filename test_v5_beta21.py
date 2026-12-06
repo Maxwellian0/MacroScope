@@ -1,0 +1,90 @@
+"""Offline HTTP regression tests with synthetic accounts and fake delivery."""
+import json,time,secrets,unittest,base64
+from unittest.mock import patch
+from cryptography.fernet import Fernet
+import account_recovery as r
+import server as s
+import test_v5_staging as base
+class FakeMail:
+    def __init__(self):self.messages=[]
+    def enqueue(self,*args):self.messages.append(args);return True
+class RecoveryTests(base.StagingTests):
+    def setUp(self):
+        super().setUp();self.mail=FakeMail();self.box=Fernet(Fernet.generate_key());self.pw=secrets.token_hex(12);self.new=secrets.token_hex(12)
+        p=patch.multiple(s,MAIL=self.mail,MFA_BOX=self.box);p.start();self.addCleanup(p.stop)
+    def act(self,a,cookie=None,**data):return self.req('/api/action',{'action':a,**data},cookie=cookie)
+    def security(self,a,cookie=None,**data):return self.req('/api/security',{'action':a,**data},cookie=cookie)
+    def signup(self,name='fixture'):
+        st,h,_=self.act('signup',name=name,password=self.pw);self.assertEqual(st,200);return h['Set-Cookie'].split(';')[0]
+    def login(self,password=None,**extra):return self.act('login',name='fixture',password=password or self.pw,**extra)
+    def account(self,cookie):return json.loads(self.req('/api/state',cookie=cookie)[2])
+    def verify_email(self,cookie,email='fixture@example.test'):
+        self.assertEqual(self.security('verify_start',cookie,email=email,current=self.pw)[0],200)
+        code=self.mail.messages[-1][2]
+        self.assertEqual(self.security('verify_finish',cookie,code=code,current=self.pw)[0],200);return code
+    def admin(self):
+        cookie=self.signup()
+        with s.transaction() as c:c.execute("INSERT INTO member_control(name,role) VALUES('fixture','admin')")
+        return cookie
+    def enroll(self,cookie):
+        st,_,body=self.security('mfa_start',cookie,current=self.pw);self.assertEqual(st,200);secret=json.loads(body)['secret']
+        code=r.totp(secret,int(time.time()//30))
+        st,_,body=self.security('mfa_finish',cookie,current=self.pw,code=code);self.assertEqual(st,200);return secret,json.loads(body)['codes']
+    def test_email_verification_single_use_and_reset(self):
+        cookie=self.signup();code=self.verify_email(cookie)
+        self.assertEqual(self.security('verify_finish',cookie,code=code,current=self.pw)[0],400)
+        self.assertEqual(json.loads(self.req('/api/security',cookie=cookie)[2])['email'],'fixture@example.test')
+        self.assertEqual(self.security('reset_start',name='fixture')[0],200);token=self.mail.messages[-1][2]
+        with s.transaction() as c:self.assertNotIn(token,str([tuple(x) for x in c.execute('SELECT * FROM account_challenges')]))
+        self.assertEqual(self.security('reset_finish',name='fixture',code=token,new_password='short')[0],400)
+        self.assertEqual(self.security('reset_finish',name='fixture',code=token,new_password=self.new)[0],200)
+        self.assertIsNone(self.account(cookie)['user']);self.assertEqual(self.login()[0],401);self.assertEqual(self.login(password=self.new)[0],200)
+        self.assertEqual(self.security('reset_finish',name='fixture',code=token,new_password=self.pw)[0],400)
+    def test_privileged_recovery_uniform(self):
+        cookie=self.admin();self.verify_email(cookie)
+        results=[self.security('reset_start',name=name) for name in ('fixture','unknown')]
+        self.assertEqual(results[0][2],results[1][2]);self.assertEqual(len(self.mail.messages),1)
+        self.assertEqual(self.security('reset_finish',name='fixture',code=secrets.token_urlsafe(32),new_password=self.new)[0],400)
+    def test_expiry_and_credential_binding(self):
+        cookie=self.signup();self.security('verify_start',cookie,email='fixture@example.test',current=self.pw);code=self.mail.messages[-1][2]
+        with s.transaction() as c:c.execute('UPDATE account_challenges SET expires=0')
+        self.assertEqual(self.security('verify_finish',cookie,current=self.pw,code=code)[0],400)
+        self.security('verify_start',cookie,email='fixture@example.test',current=self.pw);code=self.mail.messages[-1][2]
+        self.assertEqual(self.act('change_password',cookie,current=self.pw,new_password=self.new)[0],200)
+        st,h,_=self.login(password=self.new);self.assertEqual(st,200)
+        self.assertEqual(self.security('verify_finish',h['Set-Cookie'].split(';')[0],current=self.new,code=code)[0],400)
+    def test_unique_email(self):
+        a=self.signup();self.verify_email(a);b=self.signup('second')
+        self.security('verify_start',b,email='FIXTURE@example.test',current=self.pw)
+        self.assertEqual(self.security('verify_finish',b,current=self.pw,code=self.mail.messages[-1][2])[0],400)
+    def test_mfa_enrollment_login_recovery_preservation(self):
+        cookie=self.admin();self.assertEqual(self.act('post',cookie,title='Synthetic',body='Sample',topic='Growth',region='Global')[0],200)
+        secret,codes=self.enroll(cookie);self.assertEqual(len(codes),8);self.assertIsNone(self.account(cookie)['user'])
+        with s.transaction() as c:
+            row=c.execute('SELECT * FROM account_mfa').fetchone();self.assertNotIn(secret.encode(),row['secret']);self.assertEqual(self.box.decrypt(row['secret']).decode(),secret)
+            self.assertNotIn(codes[0],str([tuple(x) for x in c.execute('SELECT * FROM account_recovery_codes')]))
+        self.assertEqual(self.login()[0],401)
+        st,h,_=self.login(factor=codes[0]);self.assertEqual(st,200);new=h['Set-Cookie'].split(';')[0]
+        self.assertEqual(self.account(new)['role'],'admin');self.assertEqual(self.account(new)['posts'][0]['title'],'Synthetic')
+        self.assertEqual(self.login(factor=codes[0])[0],401)
+        self.assertEqual(self.act('change_password',new,current=self.pw,new_password=self.new)[0],401)
+        self.assertEqual(self.security('mfa_disable',new,current=self.pw,factor=codes[1])[0],200)
+        self.assertIsNone(self.account(new)['user']);self.assertEqual(self.login()[0],200)
+    def test_rotation_missing_key(self):
+        cookie=self.admin();_,codes=self.enroll(cookie);st,h,_=self.login(factor=codes[0]);self.assertEqual(st,200);new=h['Set-Cookie'].split(';')[0]
+        st,_,b=self.security('mfa_rotate',new,current=self.pw,factor=codes[1]);self.assertEqual(st,200);new_codes=json.loads(b)['codes']
+        self.assertEqual(self.login(factor=codes[2])[0],401);self.assertEqual(self.login(factor=new_codes[0])[0],200)
+        with patch.object(s,'MFA_BOX',None):self.assertEqual(self.login(factor=new_codes[1])[0],401)
+        with s.transaction() as c:
+            with self.assertRaises(ValueError):r.configure(c,{})
+            with self.assertRaises(ValueError):r.configure(c,{'MACROSCOPE_MFA_KEY':Fernet.generate_key().decode()})
+    def test_disabled_provider_csrf(self):
+        cookie=self.signup()
+        with patch.object(s,'MAIL',None):self.assertEqual(self.security('verify_start',cookie,current=self.pw,email='fixture@example.test')[0],400)
+        self.assertEqual(self.req('/api/security',{'action':'verify_start'},cookie=cookie,origin=False)[0],403)
+        self.assertEqual(self.req('/api/security',auth=False)[0],401)
+        self.assertEqual(self.security('mfa_start',cookie,current=self.pw)[0],403)
+    def test_totp_rfc_vector(self):
+        secret=base64.b32encode(b'12345678901234567890').decode()
+        self.assertEqual(r.totp(secret,1),'287082');self.assertEqual(r.match_step(secret,'287082',0,59),1);self.assertIsNone(r.match_step(secret,'287082',1,59))
+if __name__=='__main__':unittest.main()

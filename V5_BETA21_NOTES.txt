@@ -1,0 +1,60 @@
+MacroScope v0.5-beta.2.1 — Account Verification and Recovery
+Review candidate only. Base GitHub commit: 68ca6efa6c6ac02ff763fb5aae00245b1933239f.
+Branch: v0.5-beta2.1-review. Do NOT merge or deploy until reviewed and CI passes.
+
+New additive SQLite tables: account_emails, account_challenges, account_mfa,
+account_mfa_pending, account_recovery_codes. No destructive schema changes.
+Keep MACROSCOPE_CREDENTIAL_UPGRADE=1 and private staging protection. Existing
+accounts remain valid without email or MFA. Never roll back to beta.1; once MFA
+is enrolled, beta.2 also cannot enforce the new MFA requirement. Forward fixes
+only; never restore a live database casually. Independently back up before deploy.
+
+Email: optional post-signup verification. User enters a high-entropy code on the
+site; codes not in URLs or logs. Verification expires after 30 minutes; reset after
+15 minutes. Codes single-use, bound to account, email, purpose and credential state.
+A verified address is unique; current password and MFA (if enabled) are required
+for changes. Email-only reset is prohibited for administrators/moderators/MFA users.
+Reset revokes sessions; a recovery code for MFA is a second factor, not a substitute
+for a lost password. Privileged recovery when password and factors are lost requires
+a separately designed and reviewed manual recovery process. Do not test that on the
+only live admin account. Security event history and change notifications not included.
+
+Provider: Resend HTTPS API, no paid plan needed for initial tests. Both
+MACROSCOPE_RESEND_API_KEY and MACROSCOPE_EMAIL_FROM must be set together or both
+omitted. Use a sending-only API key. Test sender onboarding@resend.dev is restricted
+by Resend; real delivery to other users requires a verified domain. Store secrets in
+Railway Variables, never Git, screenshots or chat. Do not add secrets before the
+review deployment is approved. Disable provider click/open tracking where available.
+No real emails sent during tests. Delivery queue is bounded, volatile and has no
+automatic retries; failed deliveries require requesting a new code. Code only stored
+as a SHA-256 digest in SQLite. Provider sees recipient and email content; privacy
+notice/DPA/retention and international transfer review needed before real user use.
+
+MFA: opt-in for admins/moderators; TOTP SHA-1, 6 digits, 30 seconds, +/- 1 step,
+monotonic last-step replay protection, Fernet-encrypted secrets. Eight 128-bit
+one-time recovery codes stored as digests. Manual setup key, not QR. Enrollment and
+disabling revoke sessions. Changing password, changing verified email and replacing
+recovery codes require reauthentication and a fresh factor if enrolled. Save codes
+securely before signing in; a just-used TOTP cannot be immediately reused.
+MACROSCOPE_MFA_KEY must be a stable URL-safe base64 encoding of 32 random bytes.
+Generate locally using: py -c "import secrets,base64; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())"
+Store the key in Railway and an independent secure password manager. Do not rotate
+or remove it without a migration plan; startup fails closed for existing MFA rows if
+key is absent or mismatched. Back up key separately from database, never commit it.
+No enrollment when key absent. Enable MFA on a disposable privileged test account
+first, not the sole administrator. Keep private staging throughout.
+
+Known limitations: process-local fixed-window limits and volatile email queue;
+response bodies for reset requests are generic but timing uniformity not proven.
+No forced email at signup, mandatory privileged MFA, activity audit log, security
+notifications, lost-admin-password recovery, individual-session management,
+compromised-password screening, full dependency review, or public-launch approval.
+No actual browser tests, Docker build, live provider delivery, or full independent
+security audit completed. Test dependency cryptography==46.0.4 is a local-tested pin;
+review dependency advisories and transitive lock before deployment. Never assume
+security review complete from tests alone.
+
+Local checks: python test_v4_backend.py; python -m unittest -q test_v5_staging
+test_v5_moderation test_v5_intelligence test_v5_collection_fix test_v5_beta1
+test_v5_credential_lab test_v5_beta2 test_v5_beta21 (one command, both values of
+MACROSCOPE_TEST_UPGRADE). CI workflow includes both matrix configurations.

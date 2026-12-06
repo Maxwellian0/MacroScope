@@ -12,6 +12,7 @@ import moderation as mod
 import intelligence as econ
 import site_pages as site
 import account_security as sec
+import account_recovery as recovery
 from contextlib import contextmanager
 ROOT=Path(__file__).resolve().parent
 DB=ROOT/'macroscope.db'
@@ -19,6 +20,8 @@ MODE='local'
 STAGING_PASSWORD=''
 ORIGIN=''
 CREDENTIAL_UPGRADE=False
+MAIL=None
+MFA_BOX=None
 LIMITS=sec.Limits()
 CACHE={}
 CACHE_LOCKS=tuple(threading.RLock() for _ in range(64))
@@ -60,7 +63,7 @@ def init():
         if 'chart' not in [r[1] for r in c.execute('PRAGMA table_info(posts)')]:c.execute('ALTER TABLE posts ADD COLUMN chart TEXT')
 
     with transaction() as c:
-        mod.init(c);econ.init(c)
+        mod.init(c);econ.init(c);recovery.init(c)
     seed=ROOT/'archive_seed.json'
     if seed.exists():archive_store(json.loads(seed.read_text(encoding='utf-8')))
 
@@ -326,6 +329,11 @@ class Handler(BaseHTTPRequestHandler):
             except sqlite3.Error:return self.sendjson({'status':'unavailable'},503)
         if not self.staging_gate():return
         try:
+            if u.path=='/api/security':
+                with transaction() as c:
+                    user=auth(c,self.headers)
+                    if not user:return self.sendjson({'error':'Sign in first.'},401)
+                    return self.sendjson(recovery.status(c,user,MAIL,MFA_BOX))
             if u.path=='/api/mod':
                 with transaction() as c:
                     user=auth(c,self.headers)
@@ -394,7 +402,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.staging_gate():return
         path=urllib.parse.urlparse(self.path).path
-        if urllib.parse.urlparse(self.path).path not in ('/api/action','/api/community','/api/mod'):
+        if urllib.parse.urlparse(self.path).path not in ('/api/action','/api/community','/api/mod','/api/security'):
             return self.sendjson({'error':'Not found'},404)
         if MODE=='staging' and self.headers.get('Origin')!=ORIGIN:
             return self.sendjson({'error':'Invalid request origin'},403)
@@ -414,6 +422,21 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(name,str) or not isinstance(pw,str) or not re.fullmatch(r'[A-Za-z0-9_]{3,30}',name.strip()) or not 1<=len(pw.strip())<=128:return self.sendjson({'error':'Invalid username or password'},400)
                 if not LIMITS.allow('auth',60,60) or not LIMITS.allow(('auth',name.strip().casefold()),8,60):return self.throttled()
                 if action=='signup' and not LIMITS.allow('signup',20,300):return self.throttled()
+            if path=='/api/security':
+                name=d.get('name','')
+                if not isinstance(name,str) or len(name)>30:return self.sendjson({'error':'Invalid username'},400)
+                if not LIMITS.allow('security',30,60):return self.throttled()
+                with transaction() as c:
+                    c.execute('BEGIN IMMEDIATE');user=auth(c,self.headers)
+                    key=name.casefold() if action in ('reset_start','reset_finish') else user or ''
+                    if not LIMITS.allow(('security',key),8,300):return self.throttled()
+                    if action.endswith('_start') and not LIMITS.allow(('security_start',key),3,900):return self.throttled()
+                    if action in ('verify_start','reset_start') and not LIMITS.allow('mail_requests',80,86400):return self.throttled()
+                    data,delivery,clear=recovery.handle(c,user,d,MAIL,MFA_BOX)
+                    c.commit()
+                if delivery and not MAIL.enqueue(*delivery) and action=='verify_start':
+                    return self.sendjson({'error':'Email delivery busy; request a new code later.'},503)
+                return self.sendjson(data,cookie='msid=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0' if clear else None)
             def txt(k,maxlen):
                 v=d.get(k,'')
                 if not isinstance(v,str):raise ValueError('Invalid '+k)
@@ -439,6 +462,7 @@ class Handler(BaseHTTPRequestHandler):
                         r=c.execute('SELECT * FROM users WHERE name=?',(name,)).fetchone()
                         if not sec.verify(p,r):return self.sendjson({'error':'Incorrect username or password'},401)
                         if mod.role(c,name)=='suspended':return self.sendjson({'error':'Account suspended'},403)
+                        if not recovery.factor(c,name,d.get('factor'),MFA_BOX):return self.sendjson({'error':'Incorrect authenticator or recovery code'},401)
                         if CREDENTIAL_UPGRADE and not r['hash'].startswith(sec.PREFIX):
                             salt=secrets.token_hex(16);record=sec.PREFIX+sec.derive(p,salt,sec.ROUNDS)
                             c.execute('UPDATE users SET salt=?,hash=? WHERE name=?',(salt,record,name))
@@ -455,7 +479,7 @@ class Handler(BaseHTTPRequestHandler):
                 elif action=='change_password':
                     if not LIMITS.allow(('password_change',user),5,300):return self.throttled()
                     r=c.execute('SELECT * FROM users WHERE name=?',(user,)).fetchone()
-                    if not sec.verify(d.get('current'),r):return self.sendjson({'error':'Incorrect password'},401)
+                    if not sec.verify(d.get('current'),r) or not recovery.factor(c,user,d.get('factor'),MFA_BOX):return self.sendjson({'error':'Incorrect password or authenticator/recovery code'},401)
                     salt,record=sec.new_record(d.get('new_password'))
                     # Never downgrade a migrated account, even with the upgrade flag off.
                     if not CREDENTIAL_UPGRADE and not r['hash'].startswith(sec.PREFIX):record=password_hash(d['new_password'],salt)
@@ -513,7 +537,9 @@ if __name__=='__main__':
     if flag not in ('0','1'):p.error('MACROSCOPE_CREDENTIAL_UPGRADE must be 0 or 1')
     CREDENTIAL_UPGRADE=flag=='1'
     init()
-    if not args.resolve:activate_credential_upgrade()
+    if not args.resolve:
+        with transaction() as c:MAIL,MFA_BOX=recovery.configure(c)
+        activate_credential_upgrade()
     if args.resolve:
         q,o,e=args.resolve
         if q not in ('uk-cpi','world-gdp','us-gdp') or o not in ('0','1') or not e.startswith('https://'):p.error('Use a known question, 0 or 1, and an HTTPS official evidence URL')
