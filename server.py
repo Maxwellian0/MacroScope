@@ -13,6 +13,7 @@ import intelligence as econ
 import site_pages as site
 import account_security as sec
 import account_recovery as recovery
+import privacy
 from contextlib import contextmanager
 ROOT=Path(__file__).resolve().parent
 DB=ROOT/'macroscope.db'
@@ -22,6 +23,7 @@ ORIGIN=''
 CREDENTIAL_UPGRADE=False
 MAIL=None
 MFA_BOX=None
+SELF_SERVICE_ERASURE=False
 LIMITS=sec.Limits()
 CACHE={}
 CACHE_LOCKS=tuple(threading.RLock() for _ in range(64))
@@ -63,7 +65,7 @@ def init():
         if 'chart' not in [r[1] for r in c.execute('PRAGMA table_info(posts)')]:c.execute('ALTER TABLE posts ADD COLUMN chart TEXT')
 
     with transaction() as c:
-        mod.init(c);econ.init(c);recovery.init(c)
+        mod.init(c);econ.init(c);recovery.init(c);privacy.init(c)
     seed=ROOT/'archive_seed.json'
     if seed.exists():archive_store(json.loads(seed.read_text(encoding='utf-8')))
 
@@ -223,7 +225,7 @@ def community(c):
     cutoff=datetime.fromtimestamp(time.time()-30*86400,timezone.utc).isoformat()
     # Aggregate inputs only; do not expose individual account names in shared sentiment data.
     sentiment=[dict(r) for r in c.execute('SELECT region,period,value FROM sentiment WHERE updated>=?',(cutoff,))]
-    profiles={r['author']:{'bio':r['bio'],'interests':r['interests']} for r in c.execute('SELECT * FROM analyst_profiles')}
+    profiles={r['author']:{'bio':r['bio'],'interests':r['interests']} for r in c.execute('SELECT p.* FROM analyst_profiles p LEFT JOIN privacy_settings v ON p.author=v.name WHERE COALESCE(v.profile_visible,1)=1')}
     return {'sentiment':sentiment,'profiles':profiles}
 def community_action(c,user,d):
     if d.get('action')=='sentiment':
@@ -329,6 +331,11 @@ class Handler(BaseHTTPRequestHandler):
             except sqlite3.Error:return self.sendjson({'status':'unavailable'},503)
         if not self.staging_gate():return
         try:
+            if u.path=='/api/privacy':
+                with transaction() as c:
+                    user=auth(c,self.headers)
+                    if not user:return self.sendjson({'error':'Sign in first.'},401)
+                    return self.sendjson(privacy.status(c,user,SELF_SERVICE_ERASURE))
             if u.path=='/api/security':
                 with transaction() as c:
                     user=auth(c,self.headers)
@@ -340,6 +347,7 @@ class Handler(BaseHTTPRequestHandler):
                     if not user:return self.sendjson({'error':'Sign in to MacroScope'},401)
                     data=mod.dashboard(c,user,q.get('q',[''])[0])
                     if data['role'] in ('admin','moderator'):data['sources']=econ.statuses(c)
+                    if data['role']=='admin':data['privacyRequests']=privacy.rows(c,'SELECT id,name,kind,created FROM privacy_requests ORDER BY created LIMIT 100',())
                     return self.sendjson(data)
             if u.path=='/api/research/catalog':return self.sendjson(econ.catalog())
             if u.path=='/api/research':
@@ -402,7 +410,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.staging_gate():return
         path=urllib.parse.urlparse(self.path).path
-        if urllib.parse.urlparse(self.path).path not in ('/api/action','/api/community','/api/mod','/api/security'):
+        if urllib.parse.urlparse(self.path).path not in ('/api/action','/api/community','/api/mod','/api/security','/api/privacy'):
             return self.sendjson({'error':'Not found'},404)
         if MODE=='staging' and self.headers.get('Origin')!=ORIGIN:
             return self.sendjson({'error':'Invalid request origin'},403)
@@ -422,6 +430,15 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(name,str) or not isinstance(pw,str) or not re.fullmatch(r'[A-Za-z0-9_]{3,30}',name.strip()) or not 1<=len(pw.strip())<=128:return self.sendjson({'error':'Invalid username or password'},400)
                 if not LIMITS.allow('auth',60,60) or not LIMITS.allow(('auth',name.strip().casefold()),8,60):return self.throttled()
                 if action=='signup' and not LIMITS.allow('signup',20,300):return self.throttled()
+            if path=='/api/privacy':
+                if not LIMITS.allow('privacy',20,60):return self.throttled()
+                with transaction() as c:
+                    c.execute('BEGIN IMMEDIATE');user=auth(c,self.headers)
+                    if not user:return self.sendjson({'error':'Sign in first.'},401)
+                    if not LIMITS.allow(('privacy',user),5,300):return self.throttled()
+                    data,clear=privacy.handle(c,user,d,MFA_BOX,SELF_SERVICE_ERASURE)
+                    c.commit()
+                return self.sendjson(data,cookie='msid=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0' if clear else None)
             if path=='/api/security':
                 name=d.get('name','')
                 if not isinstance(name,str) or len(name)>30:return self.sendjson({'error':'Invalid username'},400)
@@ -452,6 +469,7 @@ class Handler(BaseHTTPRequestHandler):
                 if action in ('signup','login'):
                     name=txt('name',30);p=txt('password',128)
                     if action=='signup':
+                        if c.execute('SELECT 1 FROM privacy_erasures WHERE lower(name)=lower(?)',(name,)).fetchone():raise ValueError('Username already taken')
                         if CREDENTIAL_UPGRADE:salt,record=sec.new_record(d['password'])
                         else:
                             if len(p)<8:raise ValueError('Use a password of at least 8 characters.')
@@ -517,6 +535,8 @@ class Handler(BaseHTTPRequestHandler):
 def periodic_backups(stop, interval):
     while not stop.is_set():
         try:
+            with transaction() as c:
+                c.execute('BEGIN IMMEDIATE');privacy.cleanup(c)
             path=backup_database(DB)
             # Keep seven daily snapshots on the volume; Railway backups are separate.
             for old in sorted(path.parent.glob('macroscope-*.db'),reverse=True)[7:]:old.unlink()
@@ -536,6 +556,9 @@ if __name__=='__main__':
     flag=os.getenv('MACROSCOPE_CREDENTIAL_UPGRADE','0')
     if flag not in ('0','1'):p.error('MACROSCOPE_CREDENTIAL_UPGRADE must be 0 or 1')
     CREDENTIAL_UPGRADE=flag=='1'
+    erase_flag=os.getenv('MACROSCOPE_SELF_SERVICE_ERASURE','0')
+    if erase_flag not in ('0','1'):p.error('MACROSCOPE_SELF_SERVICE_ERASURE must be 0 or 1')
+    SELF_SERVICE_ERASURE=erase_flag=='1'
     init()
     if not args.resolve:
         with transaction() as c:MAIL,MFA_BOX=recovery.configure(c)

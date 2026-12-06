@@ -1,0 +1,14 @@
+Local verification against reconstructed beta.2.1 review source, synthetic databases.
+Both configurations executed in three separate batches after a combined run timed out:
+MACROSCOPE_TEST_UPGRADE=0: core 41/41 (19.864s); credentials 28/28 (12.342s);
+recovery/privacy 25/25 (19.345s). Total 94/94.
+MACROSCOPE_TEST_UPGRADE=1: core 41/41 (20.539s); credentials 28/28 (12.389s);
+recovery/privacy 25/25 (20.186s). Total 94/94.
+188 successful test executions; shared tests across both modes.
+Original test_v4_backend.py passed; JavaScript syntax, workflow YAML syntax and
+Node mocked storage consent/withdrawal assertions passed. New privacy suite has
+12 test cases including 3 inherited staging checks. Tests include authenticated
+export, no cross-account data, no-store, origin validation, guarded account deletion,
+rollback, admin/report holds, expiry cleanup, MFA reauthentication and profile visibility.
+Local cryptography is 46.0.4; CI must verify required 51.0.1 and strict image scan.
+No full real browser tests, live data, external email, Docker build or deployment.

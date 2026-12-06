@@ -1,0 +1,20 @@
+'use strict';
+const assert=require('node:assert/strict');
+const fs=require('node:fs');
+const vm=require('node:vm');
+const source=fs.readFileSync('index.html','utf8');
+const start=source.indexOf("const LOCAL='macroscope-preview-v1'");
+const end=source.indexOf('function previewMode()',start);
+assert(start>=0&&end>start);
+const saved=new Map();let reloaded=0;
+const localStorage={getItem:k=>saved.get(k)??null,setItem:(k,v)=>saved.set(k,v),removeItem:k=>saved.delete(k)};
+const context={localStorage,location:{reload:()=>reloaded++},toast:()=>{},confirm:()=>true,assert,saved};
+vm.runInNewContext(source.slice(start,end)+`
+assert.equal(deviceStorage,false);
+savedSet('macroscope-workspace-v3','x');assert.equal(saved.has('macroscope-workspace-v3'),false);
+chooseStorage(true);savedSet('macroscope-workspace-v3','x');assert.equal(savedGet('macroscope-workspace-v3'),'x');
+saved.set(LOCAL,'fixture');saved.set('ms-v4-community','fixture');chooseStorage(false);
+assert.equal(savedGet('macroscope-workspace-v3'),null);assert.equal(saved.has(LOCAL),false);assert.equal(saved.has('ms-v4-community'),false);assert.equal(saved.has('macroscope-workspace-v3'),false);assert.equal(saved.get(STORAGE_CHOICE),'off');
+`,context);
+assert.equal(reloaded,2);
+console.log('Device-storage consent and withdrawal assertions passed');

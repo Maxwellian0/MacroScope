@@ -1,0 +1,60 @@
+MacroScope beta.3 — Privacy and Data Management (review only)
+Base: beta.2.1 review c3598283479a8fdc6bdc162e54aee00808f0b9ba
+Branch: v0.5-beta3-review. Never deploy or merge into v0.5-launch yet.
+
+Three additive SQLite tables: privacy_settings, privacy_requests, privacy_erasures.
+No destructive startup migrations. Existing profiles remain visible unless changed;
+profile visibility affects analyst profiles only, not posts, replies or forecasts.
+All sensitive privacy actions use the authenticated account, current password, a fresh
+second factor where enabled, origin check in staging, rate limits and no-store responses.
+Export returns allowlisted structured account data, not a complete Article 15 response.
+Third-party moderation records, logs, processor data, backups and free-text references
+in others' contributions require separate review. Export is delivered directly to the
+browser, not written to a server export file. Very large export handling and actual
+browser downloads remain to be tested. Users must secure downloaded copies.
+
+Erasure: MACROSCOPE_SELF_SERVICE_ERASURE defaults to 0. Keep OFF until the operator's
+retention, evidence and backup restoration procedures are reviewed and tested. Requests
+are recorded with an opaque reference and shown to administrators (oldest 100). This is
+an intake queue, not a completed case-management system. No automatic notices, request
+closure or deadlines enforcement. Operator must process all requests including those
+from people unable to sign in through a verified channel. Moderators, administrators,
+suspended users and accounts tied to moderation evidence require manual handling.
+If explicitly enabled, ordinary unheld account deletion is atomic: remove credentials,
+sessions, email, MFA, profiles, preferences, forecast, vote and sentiment records;
+redact the user's text, attachment, author and time from posts and replies while
+preserving other users' contributions and thread structure. Retain a minimal restricted
+username/receipt/time ledger for suppression during restores and prevent username reuse.
+The ledger is personal data; no automatic purge is applied before a reviewed backup
+schedule exists. No promise of forensic physical erasure or complete anonymisation:
+other users' references, backups, SQLite/WAL, logs and processor records need review.
+Never restore an older snapshot directly to live or reactivate erased accounts; reconcile
+against a current protected erasure ledger first. An actual restore-suppression tool,
+external backup expiration and case completion workflow are still required.
+
+Retention: daily staging backup maintenance also removes expired sessions, email
+challenges and pending MFA setup, plus sentiment older than 30 days (matches existing
+30-day aggregation window). Keeps seven rolling automatic snapshots as before. No
+purge of evidence or live account records by maintenance. Retention intervals are
+proposed policy choices, not statutory UK GDPR durations. Review processor and Railway
+log retention, independent encrypted copies, legal holds and the ledger retention limit.
+Optional storage remains opt-in and the existing device choice is respected. Rejecting
+or withdrawing clears known optional workspace/preview keys; preference marker remains.
+Browser storage errors require browser site-data controls. No tracking added.
+
+UK GDPR/PECR design review (6 Dec 2026):
+- ICO right of access: https://ico.org.uk/for-organisations/uk-gdpr-guidance-and-resources/individual-rights/right-of-access/what-should-we-consider-when-responding-to-a-request/
+- ICO erasure: https://ico.org.uk/for-organisations/uk-gdpr-guidance-and-resources/individual-rights/individual-rights/right-to-erasure/
+- ICO portability: https://ico.org.uk/for-organisations/uk-gdpr-guidance-and-resources/individual-rights/individual-rights/right-to-data-portability/
+- ICO storage limitation: https://ico.org.uk/for-organisations/uk-gdpr-guidance-and-resources/data-protection-principles/a-guide-to-the-data-protection-principles/storage-limitation/
+- ICO storage/access: https://ico.org.uk/for-organisations/direct-marketing-and-privacy-and-electronic-communications/guidance-on-the-use-of-storage-and-access-technologies/
+Generally respond without undue delay and within one month, subject to lawful exceptions
+and extensions. Operator/controller identity, contact channel, lawful bases, retention
+schedule, processor contracts, international transfers, age and online safety policies,
+complaints procedure and final legal review are outstanding. No compliance certification.
+
+Local installed cryptography 46.0.4 (old test environment); requirements retain 51.0.1.
+CI must run with reviewed pins; full container scan inherited unchanged and is currently
+blocked by base-image vulnerabilities. Integrate beta.2.1 fixes then retest. Do not
+weaken the scan or downgrade authentication after MFA enrolment. No real data used.
+No live deployment or Railway modifications. Source changes supplied for manual review.

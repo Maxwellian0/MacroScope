@@ -3,5 +3,5 @@ WORKDIR /app
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 COPY requirements.txt ./
 RUN pip install --no-cache-dir --only-binary=:all: -r requirements.txt
-COPY account_recovery.py server.py launch_config.py moderation.py intelligence.py account_security.py site_pages.py policies.html favicon.svg research.html admin.html index.html archive_seed.json production_snapshot.json ./
+COPY privacy.py account_recovery.py server.py launch_config.py moderation.py intelligence.py account_security.py site_pages.py policies.html favicon.svg research.html admin.html index.html archive_seed.json production_snapshot.json ./
 CMD ["python", "server.py"]
