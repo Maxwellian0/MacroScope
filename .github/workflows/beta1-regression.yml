@@ -1,7 +1,7 @@
 name: MacroScope regression
 on:
   push:
-    branches: ['v0.5-beta1-review', 'v0.5-beta2-review', 'v0.5-beta2.1-review', 'v0.5-beta3-review', 'v0.5-launch']
+    branches: ['v0.5-beta1-review', 'v0.5-beta2-review', 'v0.5-beta2.1-review', 'v0.5-beta3-review', 'v0.5-beta4-review', 'v0.5-launch']
   workflow_dispatch:
 permissions:
   contents: read
@@ -15,6 +15,17 @@ jobs:
         credential_upgrade: ["0", "1"]
     env:
       MACROSCOPE_TEST_UPGRADE: ${{ matrix.credential_upgrade }}
+      MACROSCOPE_TEST_ASGI: '1'
+    services:
+      redis:
+        image: redis:8-alpine
+        ports:
+          - 6379/tcp
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -22,7 +33,9 @@ jobs:
           python-version: '3.13'
       - run: "pip install --only-binary=:all: -r requirements.txt"
       - run: python test_v4_backend.py
-      - run: python -m unittest -v test_v5_staging test_v5_moderation test_v5_intelligence test_v5_collection_fix test_v5_beta1 test_v5_credential_lab test_v5_beta2 test_v5_beta21 test_v5_beta3
+      - run: python -m unittest -v test_v5_staging test_v5_moderation test_v5_intelligence test_v5_collection_fix test_v5_beta1 test_v5_credential_lab test_v5_beta2 test_v5_beta21 test_v5_beta3 test_v5_beta4
+        env:
+          MACROSCOPE_TEST_REDIS_URL: redis://127.0.0.1:${{ job.services.redis.ports[6379] }}
       - run: node test_v5_beta3_storage.js
       - name: Check HTML script syntax
         run: |
@@ -50,14 +63,15 @@ jobs:
       - name: Private staging smoke test (no real volume or email)
         run: |
           set -eu
-          docker run -d --name macroscope-review-ci --network none --tmpfs /data \
+          docker run -d --name macroscope-review-ci --network none --cap-drop ALL --security-opt no-new-privileges --tmpfs /data:rw,uid=10001,gid=10001,mode=0700 \
             -e MACROSCOPE_MODE=staging -e MACROSCOPE_DATA_DIR=/data \
             -e MACROSCOPE_STAGING_PASSWORD=synthetic-ci-only-password-123456 \
             -e MACROSCOPE_ORIGIN=https://staging.example.test \
             -e MACROSCOPE_CREDENTIAL_UPGRADE=1 -e PORT=8080 macroscope-review:ci
           trap 'docker logs macroscope-review-ci; docker rm -f macroscope-review-ci' EXIT
           docker exec -i macroscope-review-ci python - <<'PY'
-          import time, urllib.request, urllib.error, pathlib, sqlite3
+          import os, time, urllib.request, urllib.error, pathlib, sqlite3
+          assert os.getuid() == 10001 and os.getgid() == 10001
           url = 'http://127.0.0.1:8080'
           for attempt in range(40):
               try:
@@ -80,6 +94,7 @@ jobs:
               assert c.execute('SELECT COUNT(*) FROM account_mfa').fetchone()[0] == 0
           backups = list((p/'backups').glob('macroscope-*.db'))
           assert backups
+          assert (p/'macroscope.db').stat().st_uid == 10001
           with sqlite3.connect(backups[0].as_uri()+'?mode=ro', uri=True) as c:
               assert c.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
           print('Private staging smoke test passed')
