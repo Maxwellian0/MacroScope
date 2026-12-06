@@ -1,0 +1,46 @@
+MacroScope v0.5-beta.2 — security increment 1 / review candidate only
+Base: accepted beta.1 commit 4c878a45aee2e85d555690734862a85bc4b9bed2.
+
+Do not merge into v0.5-launch or deploy this review candidate yet.
+Credential compatibility: the application accepts legacy and stronger password
+records and both raw legacy session tokens and SHA-256 digests. Existing account,
+moderation and economic tables are unchanged. Existing account passwords need
+not be changed at migration. Password changes and sign-out-all revoke sessions.
+New password changes require 15–128 characters. The signup requirement is 15
+characters with migration enabled (legacy 8-character minimum while off).
+
+MACROSCOPE_CREDENTIAL_UPGRADE defaults to 0. This transitional mode does not
+migrate existing password records or sessions. It retains legacy writes while
+adding compatible readers, password-change controls and request throttling.
+With 1, startup takes an integrity-checked SQLite backup before session migration;
+valid existing cookies retain access. Old password hashes are upgraded only on
+successful login. New sessions and passwords use digested tokens and 600,000
+PBKDF2-SHA256 iterations. The flag is parsed at startup, not dynamically.
+Disabling the flag in this same version retains support for migrated records but
+does not undo migration. NEVER roll back directly to beta.1 after activation;
+that code cannot read upgraded credentials. Expired session rows are cleaned up.
+An invalid active session record aborts the session migration transaction.
+
+Before any activation on Railway: confirm full review-branch CI (both modes),
+manual UI tests, fresh independently encrypted snapshot of the current database,
+and a recovery rehearsal using an isolated copy, never overwriting live data.
+The automatic pre-migration snapshot is on the same volume; it does not replace
+an independent backup. Retain migration-aware code for forward fixes. Reverting
+to an old database snapshot would discard writes after the snapshot.
+No live Railway changes have been made. The previous connector write restriction
+remains unresolved; this is a local review package, not a GitHub commit.
+
+Rate limits are fixed-window process-local counters. They reset on restart and
+aggregate quotas may affect other users during abuse. Not distributed protection.
+HSTS is one day in staging, with a generic server header and restricted browser
+permissions. These are incremental controls, not a complete security audit.
+Outstanding: compromised-password screening, email verification/recovery, admin
+MFA, data export/erasure, production server, distributed limits, live browser
+acceptance, dependency review and final legal/security sign-off. Keep private
+staging protection enabled. Never include databases, SSH keys or secrets in Git.
+
+Local verification commands from repository root:
+  python test_v4_backend.py
+  python -m unittest -q test_v5_staging test_v5_moderation test_v5_intelligence test_v5_collection_fix test_v5_beta1 test_v5_credential_lab test_v5_beta2
+Repeat the unittest command with MACROSCOPE_TEST_UPGRADE=1 in the test process.
+The CI workflow runs both configurations automatically on the review branch.

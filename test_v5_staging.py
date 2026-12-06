@@ -24,7 +24,7 @@ class StagingTests(unittest.TestCase):
                   'RAILWAY_VOLUME_MOUNT_PATH':str(self.root),'MACROSCOPE_STAGING_PASSWORD':self.password,
                   'MACROSCOPE_ORIGIN':self.origin}
         mode,db,pw,origin=settings(self.root,self.env)
-        self.patcher=patch.multiple(s,MODE=mode,DB=db,STAGING_PASSWORD=pw,ORIGIN=origin)
+        self.patcher=patch.multiple(s,MODE=mode,DB=db,STAGING_PASSWORD=pw,ORIGIN=origin,CREDENTIAL_UPGRADE=os.getenv("MACROSCOPE_TEST_UPGRADE")=="1",LIMITS=s.sec.Limits())
         self.patcher.start();self.addCleanup(self.patcher.stop)
         s.init()
         self.httpd=ThreadingHTTPServer(('127.0.0.1',0),s.Handler)

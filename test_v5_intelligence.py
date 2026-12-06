@@ -34,7 +34,7 @@ class IntelligenceTests(StagingTests):
         data=json.loads(self.req('/api/research/catalog')[2]);self.assertEqual(len(data['countries']),36);self.assertEqual(len(data['metrics']),18)
         self.assertEqual(self.req('/api/research?metric=unknown')[0],400);self.assertEqual(self.req('/api/research?countries=GBR,GBR')[0],400);self.assertEqual(self.req('/api/research?start=x')[0],400)
         self.assertEqual(self.req('/api/research?start=2023&end=2024&year=2024')[0],200)
-        status,h,_=self.req('/api/action',{'action':'signup','name':'owner','password':'test-password'});self.assertEqual(status,200);cookie=h['Set-Cookie'].split(';')[0]
+        status,h,_=self.req('/api/action',{'action':'signup','name':'owner','password':'test-password-fixture'});self.assertEqual(status,200);cookie=h['Set-Cookie'].split(';')[0]
         with patch.dict('os.environ',{'MACROSCOPE_ADMIN_SETUP_KEY':'test-only-key-1234567890123456789012345'}):
             self.assertEqual(self.req('/api/mod',{'action':'claim','key':'test-only-key-1234567890123456789012345'},cookie=cookie)[0],200)
         self.assertEqual(self.req('/api/action',{'action':'post','title':'Research','body':'Test','topic':'Growth','region':'Global'},cookie=cookie)[0],200)

@@ -1,0 +1,10 @@
+Local verification, 6 December 2026
+Original beta.1 baseline: 41 unittest cases passed (19.406s).
+Beta.2 migration disabled: 69 unittest cases passed (32.275s), exit 0.
+Beta.2 migration enabled: 69 unittest cases passed (33.156s), exit 0.
+The suites share test cases and inherited tests; 138 is total executions, not unique cases.
+Original test_v4_backend.py: all five printed check groups passed.
+JavaScript syntax: index.html, admin.html, research.html passed node --check.
+Tests used disposable SQLite databases and mocked data providers. No live account
+data, network provider tests, real-device tests, or external CI runs performed.
+Existing non-fatal SQLite resource warnings remain in inherited tests.

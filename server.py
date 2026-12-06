@@ -11,12 +11,15 @@ import threading, logging
 import moderation as mod
 import intelligence as econ
 import site_pages as site
+import account_security as sec
 from contextlib import contextmanager
 ROOT=Path(__file__).resolve().parent
 DB=ROOT/'macroscope.db'
 MODE='local'
 STAGING_PASSWORD=''
 ORIGIN=''
+CREDENTIAL_UPGRADE=False
+LIMITS=sec.Limits()
 CACHE={}
 CACHE_LOCKS=tuple(threading.RLock() for _ in range(64))
 TOPICS=['Growth','Inflation','Interest rates','Labour','Technology & AI','Real estate','Trade','Public debt','Energy','Financial markets']
@@ -251,10 +254,25 @@ def ons_releases(upcoming=True):
         return {'items':items,'fetched':now()}
     return cached('ons:'+str(upcoming),fetch,1800)
 
+def cookie_token(headers):
+    return next((x.strip()[5:] for x in headers.get('Cookie','').split(';') if x.strip().startswith('msid=')),None)
+
 def auth(c,headers):
-    cookies=headers.get('Cookie','');token=next((x.strip()[5:] for x in cookies.split(';') if x.strip().startswith('msid=')),None)
-    if not token:return None
-    row=c.execute('SELECT name FROM sessions WHERE token=? AND expires>?',(token,time.time())).fetchone();return row['name'] if row and mod.role(c,row['name'])!='suspended' else None
+    return sec.session_user(c,cookie_token(headers))
+
+def revoke_cookie(c,headers):
+    token=cookie_token(headers)
+    try: digest=sec.token_digest(token)
+    except ValueError: return
+    c.execute('DELETE FROM sessions WHERE token IN (?,?)',(token,digest))
+
+def activate_credential_upgrade():
+    # Called before the server accepts requests. Snapshot before any credential writes.
+    if not CREDENTIAL_UPGRADE:return
+    backup_database(DB)
+    with transaction() as c:
+        c.execute('BEGIN IMMEDIATE');sec.migrate_sessions(c)
+
 
 def password_hash(p,salt): return hashlib.pbkdf2_hmac('sha256',p.encode(),bytes.fromhex(salt),300000).hex()
 
@@ -268,6 +286,8 @@ def state(c,user):
     return {'user':user,'role':mod.role(c,user),'announcement':mod.announcement(c),'posts':posts,'prefs':prefs,'forecasts':[dict(r) for r in c.execute('SELECT * FROM forecasts')],'resolutions':[dict(r) for r in c.execute('SELECT * FROM resolutions')]}
 
 class Handler(BaseHTTPRequestHandler):
+    server_version="MacroScope"
+    sys_version=""
     def setup(self):
         super().setup()
         self.connection.settimeout(20)
@@ -276,6 +296,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('X-Frame-Options','DENY')
         self.send_header('Referrer-Policy','strict-origin-when-cross-origin')
         self.send_header('X-Robots-Tag','noindex, nofollow')
+        self.send_header('Permissions-Policy','camera=(), microphone=(), geolocation=()')
+        if MODE=='staging':self.send_header('Strict-Transport-Security','max-age=86400')
         super().end_headers()
     def staging_gate(self):
         if MODE != 'staging' or valid_gate(self.headers.get('Authorization'),STAGING_PASSWORD):return True
@@ -283,8 +305,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('WWW-Authenticate','Basic realm="MacroScope staging", charset="UTF-8"')
         self.send_header('Cache-Control','no-store')
         self.send_header('Content-Length','0');self.end_headers();return False
+    def throttled(self):
+        return self.sendjson({'error':'Too many requests; try again later.'},429)
     def sendjson(self,data,status=200,cookie=None):
         raw=json.dumps(data,ensure_ascii=False).encode();self.send_response(status);self.send_header('Content-Type','application/json; charset=utf-8');self.send_header('Cache-Control','no-store');self.send_header('Content-Length',str(len(raw)))
+        if status==429:self.send_header('Retry-After','300')
         if cookie:self.send_header('Set-Cookie',cookie+('; Secure' if MODE=='staging' else ''))
         self.end_headers();self.wfile.write(raw)
     def send_page(self, raw, status=200, content_type='text/html; charset=utf-8', compressed=False, vary=False):
@@ -368,6 +393,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_page(site.error_page(503),503)
     def do_POST(self):
         if not self.staging_gate():return
+        path=urllib.parse.urlparse(self.path).path
         if urllib.parse.urlparse(self.path).path not in ('/api/action','/api/community','/api/mod'):
             return self.sendjson({'error':'Not found'},404)
         if MODE=='staging' and self.headers.get('Origin')!=ORIGIN:
@@ -379,49 +405,83 @@ class Handler(BaseHTTPRequestHandler):
             if n<=0:return self.sendjson({'error':'Invalid request length'},400)
             d=json.loads(self.rfile.read(n));
             if not isinstance(d,dict):return self.sendjson({'error':'JSON object required'},400)
-            action=d.get('action');
+            action=d.get('action')
+            if not isinstance(action,str):return self.sendjson({'error':'Invalid action'},400)
+            if path=='/api/community' and action not in ('sentiment','profile'):return self.sendjson({'error':'Invalid community action'},400)
+            if not LIMITS.allow('writes',180,60):return self.throttled()
+            if path=='/api/action' and action in ('signup','login'):
+                name=d.get('name');pw=d.get('password')
+                if not isinstance(name,str) or not isinstance(pw,str) or not re.fullmatch(r'[A-Za-z0-9_]{3,30}',name.strip()) or not 1<=len(pw.strip())<=128:return self.sendjson({'error':'Invalid username or password'},400)
+                if not LIMITS.allow('auth',60,60) or not LIMITS.allow(('auth',name.strip().casefold()),8,60):return self.throttled()
+                if action=='signup' and not LIMITS.allow('signup',20,300):return self.throttled()
             def txt(k,maxlen):
-                v=str(d.get(k,'')).strip()
+                v=d.get(k,'')
+                if not isinstance(v,str):raise ValueError('Invalid '+k)
+                v=v.strip()
                 if not v or len(v)>maxlen:raise ValueError('Invalid '+k)
                 return v
             with transaction() as c:
                 c.execute('BEGIN IMMEDIATE')
                 user=auth(c,self.headers);cookie=None
-                if urllib.parse.urlparse(self.path).path=='/api/mod':
+                if user and not LIMITS.allow(('user',user),60,60):return self.throttled()
+                if path=='/api/mod':
                     mod.action(c,user,d);c.commit();return self.sendjson({'ok':True})
                 if action in ('signup','login'):
                     name=txt('name',30);p=txt('password',128)
-                    if not re.fullmatch(r'[A-Za-z0-9_]{3,30}',name) or len(p)<8:raise ValueError('Use 3–30 letters/numbers/underscores and a password of at least 8 characters.')
                     if action=='signup':
-                        salt=secrets.token_hex(16)
-                        try:c.execute('INSERT INTO users(name,salt,hash) VALUES(?,?,?)',(name,salt,password_hash(p,salt)))
+                        if CREDENTIAL_UPGRADE:salt,record=sec.new_record(d['password'])
+                        else:
+                            if len(p)<8:raise ValueError('Use a password of at least 8 characters.')
+                            salt=secrets.token_hex(16);record=password_hash(p,salt)
+                        try:c.execute('INSERT INTO users(name,salt,hash) VALUES(?,?,?)',(name,salt,record))
                         except sqlite3.IntegrityError:raise ValueError('Username already taken')
                     else:
                         r=c.execute('SELECT * FROM users WHERE name=?',(name,)).fetchone()
-                        if not r or not hmac.compare_digest(r['hash'],password_hash(p,r['salt'])):raise ValueError('Incorrect username or password')
+                        if not sec.verify(p,r):return self.sendjson({'error':'Incorrect username or password'},401)
+                        if mod.role(c,name)=='suspended':return self.sendjson({'error':'Account suspended'},403)
+                        if CREDENTIAL_UPGRADE and not r['hash'].startswith(sec.PREFIX):
+                            salt=secrets.token_hex(16);record=sec.PREFIX+sec.derive(p,salt,sec.ROUNDS)
+                            c.execute('UPDATE users SET salt=?,hash=? WHERE name=?',(salt,record,name))
                     if mod.role(c,name)=='suspended':return self.sendjson({'error':'Account suspended'},403)
-                    token=secrets.token_urlsafe(32);c.execute('INSERT INTO sessions VALUES(?,?,?)',(token,name,time.time()+86400*7));user=name;cookie=f'msid={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800'
+                    revoke_cookie(c,self.headers)
+                    c.execute('DELETE FROM sessions WHERE expires<=?',(time.time(),))
+                    token=secrets.token_urlsafe(32);stored=sec.token_digest(token) if CREDENTIAL_UPGRADE else token
+                    c.execute('INSERT INTO sessions VALUES(?,?,?)',(stored,name,time.time()+86400*7));user=name;cookie=f'msid={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800'
                 elif action=='logout':
-                    token=next((x.strip()[5:] for x in self.headers.get('Cookie','').split(';') if x.strip().startswith('msid=')),None)
-                    c.execute('DELETE FROM sessions WHERE token=?',(token,));user=None;cookie='msid=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0'
+                    revoke_cookie(c,self.headers);user=None;cookie='msid=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0'
                 elif not user:return self.sendjson({'error':'Sign in to participate'},401)
+                elif action=='logout_all':
+                    sec.revoke_all(c,user);user=None;cookie='msid=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0'
+                elif action=='change_password':
+                    if not LIMITS.allow(('password_change',user),5,300):return self.throttled()
+                    r=c.execute('SELECT * FROM users WHERE name=?',(user,)).fetchone()
+                    if not sec.verify(d.get('current'),r):return self.sendjson({'error':'Incorrect password'},401)
+                    salt,record=sec.new_record(d.get('new_password'))
+                    # Never downgrade a migrated account, even with the upgrade flag off.
+                    if not CREDENTIAL_UPGRADE and not r['hash'].startswith(sec.PREFIX):record=password_hash(d['new_password'],salt)
+                    c.execute('UPDATE users SET salt=?,hash=? WHERE name=?',(salt,record,user))
+                    sec.revoke_all(c,user);user=None;cookie='msid=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0'
                 elif urllib.parse.urlparse(self.path).path=='/api/community':
                     community_action(c,user,d);c.commit();return self.sendjson(community(c))
                 elif action=='prefs':
                     p={'regions':[x for x in d.get('regions',[]) if x in REGIONS],'topics':[x for x in d.get('topics',[]) if x in TOPICS]};c.execute('UPDATE users SET prefs=? WHERE name=?',(json.dumps(p),user))
                 elif action=='post':
+                    if not LIMITS.allow(('post',user),5,60):return self.throttled()
                     topic=txt('topic',50);region=txt('region',50)
                     if topic not in TOPICS or region not in REGIONS:raise ValueError('Invalid category')
                     c.execute('INSERT INTO posts(author,title,body,topic,region,created,chart) VALUES(?,?,?,?,?,?,?)',(user,txt('title',160),txt('body',5000),topic,region,now(),json.dumps(validate_chart(d['chart'])) if d.get('chart') else None))
                 elif action in ('comment','vote'):
-                    pid=int(d['id']);
+                    pid=d.get('id')
+                    if type(pid) is not int or not 0<pid<2**63:raise ValueError('Invalid post ID')
                     if not c.execute('SELECT 1 FROM posts p LEFT JOIN post_control m ON p.id=m.id WHERE p.id=? AND COALESCE(m.hidden,0)=0',(pid,)).fetchone():raise ValueError('Post not found')
+                    if action=='comment' and not LIMITS.allow(('comment',user),10,60):return self.throttled()
                     if action=='comment' and c.execute('SELECT 1 FROM post_control WHERE id=? AND locked=1',(pid,)).fetchone():raise ValueError('Discussion is locked')
                     if action=='comment':c.execute('INSERT INTO comments(post,author,body,created) VALUES(?,?,?,?)',(pid,user,txt('body',2000),now()))
                     elif c.execute('SELECT 1 FROM votes WHERE post=? AND author=?',(pid,user)).fetchone():c.execute('DELETE FROM votes WHERE post=? AND author=?',(pid,user))
                     else:c.execute('INSERT INTO votes VALUES(?,?)',(pid,user))
                 elif action=='forecast':
-                    question=txt('question',50);prob=int(d['probability']);
+                    question=txt('question',50);prob=d.get('probability')
+                    if type(prob) is not int:raise ValueError('Invalid probability')
                     if question not in ('uk-cpi','world-gdp','us-gdp') or not 0<=prob<=100:raise ValueError('Invalid forecast')
                     if datetime.now(timezone.utc)>=datetime(2027,12,1,tzinfo=timezone.utc) or c.execute('SELECT 1 FROM resolutions WHERE question=?',(question,)).fetchone():raise ValueError('Forecasting is closed')
                     c.execute('INSERT INTO forecasts VALUES(?,?,?,?,?) ON CONFLICT(question,author) DO UPDATE SET probability=excluded.probability,reasoning=excluded.reasoning,updated=excluded.updated',(question,user,prob,txt('reasoning',2000),now()))
@@ -449,7 +509,11 @@ if __name__=='__main__':
     os.umask(0o077)
     if args.backup:
         print(backup_database(DB));raise SystemExit(0)
+    flag=os.getenv('MACROSCOPE_CREDENTIAL_UPGRADE','0')
+    if flag not in ('0','1'):p.error('MACROSCOPE_CREDENTIAL_UPGRADE must be 0 or 1')
+    CREDENTIAL_UPGRADE=flag=='1'
     init()
+    if not args.resolve:activate_credential_upgrade()
     if args.resolve:
         q,o,e=args.resolve
         if q not in ('uk-cpi','world-gdp','us-gdp') or o not in ('0','1') or not e.startswith('https://'):p.error('Use a known question, 0 or 1, and an HTTPS official evidence URL')

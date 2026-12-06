@@ -41,7 +41,7 @@ class BetaTests(StagingTests):
 
     def test_admin_survives_reinit(self):
         with patch.dict('os.environ',{'MACROSCOPE_ADMIN_SETUP_KEY':'test-only-key-1234567890123456789012345'}):
-            status,h,_=self.req('/api/action',{'action':'signup','name':'owner','password':'test-password'});self.assertEqual(status,200)
+            status,h,_=self.req('/api/action',{'action':'signup','name':'owner','password':'test-password-fixture'});self.assertEqual(status,200)
             cookie=h['Set-Cookie'].split(';')[0]
             self.assertEqual(self.req('/api/mod',{'action':'claim','key':'test-only-key-1234567890123456789012345'},cookie=cookie)[0],200)
         s.init()
