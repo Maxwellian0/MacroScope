@@ -1,7 +1,7 @@
 name: MacroScope regression
 on:
   push:
-    branches: ['v0.5-beta1-review', 'v0.5-beta2-review', 'v0.5-beta2.1-review', 'v0.5-beta3-review', 'v0.5-beta4-review', 'v0.5-beta5-review', 'v0.5-launch']
+    branches: ['v0.5-beta1-review', 'v0.5-beta2-review', 'v0.5-beta2.1-review', 'v0.5-beta3-review', 'v0.5-beta4-review', 'v0.5-beta5-review', 'v0.5-beta5-volume-review', 'v0.5-launch']
   workflow_dispatch:
 permissions:
   contents: read
@@ -117,6 +117,27 @@ jobs:
               assert c.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
           print('Private staging smoke test passed')
           PY
+      - name: Linux ownership tests (real UID/GID transition, disposable files)
+        run: |
+          docker run --rm --user 0:0 --network none --read-only \
+            --security-opt no-new-privileges --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
+            --mount "type=bind,source=$GITHUB_WORKSPACE,target=/review,readonly" \
+            -w /review macroscope-review:ci python -m unittest -v test_v5_volume_migration
+      - name: Existing root-owned volume startup (no network, synthetic records)
+        run: |
+          set -eu
+          docker run -d --name macroscope-volume-ci --user 0:0 --network none --read-only \
+            --security-opt no-new-privileges --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
+            --tmpfs /data:rw,uid=0,gid=0,mode=0755 \
+            --mount "type=bind,source=$GITHUB_WORKSPACE,target=/review,readonly" \
+            -e PYTHONPATH=/app -e RAILWAY_ENVIRONMENT_ID=synthetic-ci -e RAILWAY_VOLUME_MOUNT_PATH=/data \
+            -e MACROSCOPE_MODE=staging -e MACROSCOPE_CREDENTIAL_UPGRADE=1 \
+            -e MACROSCOPE_VOLUME_MIGRATION=1 -e MACROSCOPE_ADMIN_SETUP_KEY= \
+            -e MACROSCOPE_STAGING_PASSWORD=synthetic-ci-fixture-password-123456 \
+            -e MACROSCOPE_ORIGIN=https://staging.example.test -e PORT=8080 \
+            macroscope-review:ci /bin/sh -ec 'python /review/test_v5_volume_container.py seed; exec python /app/volume_startup.py'
+          trap 'docker logs macroscope-volume-ci; docker rm -f macroscope-volume-ci' EXIT
+          docker exec --user 10001:10001 macroscope-volume-ci python /review/test_v5_volume_container.py check
       - name: Scan container vulnerabilities
         if: ${{ !cancelled() && steps.image_build.outcome == 'success' }}
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
