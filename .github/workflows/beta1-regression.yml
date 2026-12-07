@@ -1,7 +1,7 @@
 name: MacroScope regression
 on:
   push:
-    branches: ['v0.5-beta1-review', 'v0.5-beta2-review', 'v0.5-beta2.1-review', 'v0.5-beta3-review', 'v0.5-beta4-review', 'v0.5-beta5-review', 'v0.5-beta5-volume-review', 'v0.5-beta5.1-review', 'v0.5-launch']
+    branches: ['v0.5-beta1-review', 'v0.5-beta2-review', 'v0.5-beta2.1-review', 'v0.5-beta3-review', 'v0.5-beta4-review', 'v0.5-beta5-review', 'v0.5-beta5-volume-review', 'v0.5-beta5.1-review', 'v0.5-beta5.2-review', 'v0.5-launch']
   workflow_dispatch:
 permissions:
   contents: read
@@ -65,6 +65,15 @@ jobs:
         run: |
           docker build --pull -t macroscope-review:ci .
           docker image inspect macroscope-review:ci --format 'Image ID: {{.Id}} | Architecture: {{.Architecture}} | User: {{.Config.User}}'
+      - name: Capture build identity and runtime inventory
+        run: |
+          mkdir -p image-evidence
+          git rev-parse HEAD > image-evidence/commit.txt
+          sha256sum Dockerfile requirements.txt > image-evidence/build-inputs.sha256
+          docker image inspect macroscope-review:ci --format '{{.Id}} {{.Architecture}} {{.Config.User}}' > image-evidence/image-identity.txt
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+            macroscope-review:ci python /app/image_inventory.py > image-evidence/runtime-inventory.json
+          python -m json.tool image-evidence/runtime-inventory.json > /dev/null
       - name: Verify installed packages and non-root image defaults
         run: |
           docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
@@ -128,7 +137,7 @@ jobs:
           docker run --rm --user 0:0 --network none --read-only \
             --security-opt no-new-privileges --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
             --mount "type=bind,source=$GITHUB_WORKSPACE,target=/review,readonly" \
-            -w /review macroscope-review:ci python -m unittest -v test_v5_volume_migration
+            -w /review macroscope-review:ci python -m unittest -v test_v5_volume_migration test_v5_beta52
       - name: Existing root-owned volume startup (no network, synthetic records)
         run: |
           set -eu
@@ -150,7 +159,33 @@ jobs:
         with:
           version: 'v0.76.1'
           image-ref: 'macroscope-review:ci'
-          format: 'table'
+          format: 'json'
+          output: 'image-evidence/trivy-vulnerabilities.json'
           exit-code: '1'
           ignore-unfixed: 'false'
           severity: 'HIGH,CRITICAL'
+      - name: Summarise image scan
+        if: ${{ !cancelled() && steps.image_build.outcome == 'success' }}
+        run: |
+          python - <<'PY'
+          import json, pathlib
+          p=pathlib.Path('image-evidence/trivy-vulnerabilities.json')
+          data=json.loads(p.read_text())
+          totals={'HIGH':0,'CRITICAL':0}
+          for target in data.get('Results',[]):
+              findings=target.get('Vulnerabilities') or []
+              for v in findings:
+                  if v.get('Severity') in totals: totals[v['Severity']]+=1
+              print(target.get('Target'), 'vulnerabilities:', len(findings))
+          if not data.get('Results'): raise SystemExit('Missing scan results')
+          print('High/critical findings:',totals)
+          if any(totals.values()): raise SystemExit('Vulnerability gate failed')
+          PY
+      - name: Retain image security evidence
+        if: ${{ !cancelled() && steps.image_build.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: macroscope-image-security-${{ github.sha }}
+          path: image-evidence/
+          retention-days: 14
+          if-no-files-found: error
