@@ -1,7 +1,7 @@
 name: MacroScope regression
 on:
   push:
-    branches: ['v0.5-beta1-review', 'v0.5-beta2-review', 'v0.5-beta2.1-review', 'v0.5-beta3-review', 'v0.5-beta4-review', 'v0.5-beta5-review', 'v0.5-beta5-volume-review', 'v0.5-beta5.1-review', 'v0.5-beta5.2-review', 'v0.5-beta6-phase1-review', 'v0.5-beta6-phase1.1-review', 'v0.5-launch']
+    branches: ['v0.5-beta1-review', 'v0.5-beta2-review', 'v0.5-beta2.1-review', 'v0.5-beta3-review', 'v0.5-beta4-review', 'v0.5-beta5-review', 'v0.5-beta5-volume-review', 'v0.5-beta5.1-review', 'v0.5-beta5.2-review', 'v0.5-beta6-phase1-review', 'v0.5-beta6-phase1.1-review', 'v0.5-beta6-phase1.2-review', 'v0.5-launch']
   workflow_dispatch:
 permissions:
   contents: read
