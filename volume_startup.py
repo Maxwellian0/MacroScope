@@ -5,6 +5,7 @@ listen on the network as root. The mounted volume must have a single writer;
 Railway's exclusive volume deployment supplies that prerequisite.
 """
 import ctypes
+import json
 import os
 import re
 import sqlite3
@@ -13,7 +14,8 @@ import sys
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
-from launch_config import settings, backup_database
+from storage_core import settings, backup_database
+from backup_lifecycle import recover_interrupted, is_quarantine
 
 UID = GID = 10001
 ROOT = Path(__file__).resolve().parent
@@ -48,7 +50,7 @@ def inventory(data):
         if os.path.lexists(p):
             checked(p); files.append(p)
     for p in sorted(backups.iterdir()):
-        if not BACKUP.fullmatch(p.name):
+        if not (BACKUP.fullmatch(p.name) or is_quarantine(p.name)):
             raise RuntimeError('Unexpected backup-directory entry; inspect manually')
         checked(p); files.append(p)
     return files, [backups, data]
@@ -75,6 +77,25 @@ def needs_change(path, directory=False):
     return (s.st_uid, s.st_gid, stat.S_IMODE(s.st_mode)) != (UID, GID, 0o700 if directory else 0o600)
 
 
+def mismatch_report(files, dirs):
+    # Only fixed database names and validated generated backup names are logged.
+    result = []
+    for p, directory in [(p, False) for p in files] + [(p, True) for p in dirs]:
+        if needs_change(p, directory):
+            s = checked(p, directory)
+            result.append({'component': 'volume-root' if p in dirs and p == dirs[-1] else p.name,
+                           'uid': s.st_uid, 'gid': s.st_gid,
+                           'mode': format(stat.S_IMODE(s.st_mode), '04o'),
+                           'expected_uid': UID, 'expected_gid': GID,
+                           'expected_mode': '0700' if directory else '0600'})
+    return result
+
+
+def report_mismatches(report):
+    if report:
+        print('MacroScope volume mismatches:', json.dumps({'count':len(report), 'entries':report[:40]}, sort_keys=True), flush=True)
+
+
 def fix(path, directory=False):
     # The service is stopped and the volume is exclusively mounted. Use an open
     # descriptor anyway, so chmod/chown cannot follow a substituted symlink.
@@ -99,19 +120,35 @@ def migrate(data):
     """For a stopped service on an exclusively mounted volume, as root only."""
     if os.geteuid() != 0:
         raise RuntimeError('Ownership migration requires authorised root startup')
-    files, dirs = inventory(data)
+    # Validate the live DB and administrator before any interrupted-file recovery.
+    checked(data, True)
     db = data / 'macroscope.db'
+    checked(db)
+    if db.stat().st_size == 0:
+        raise RuntimeError('Existing database is empty')
+    checked(data/'backups', True)
+    for suffix in ('-wal','-shm','-journal'):
+        sidecar = data/(db.name+suffix)
+        if os.path.lexists(sidecar): checked(sidecar)
+    verify_db(db)
+    recover_interrupted(data/'backups')
+    files, dirs = inventory(data)
     # Back up *before* changing permissions. SQLite includes committed WAL rows.
     verify_db(db)
     files, dirs = inventory(data)  # Read-only SQLite may create/remove sidecars.
-    if not (any(needs_change(p) for p in files) or any(needs_change(p, True) for p in dirs)):
+    report = mismatch_report(files, dirs)
+    report_mismatches(report)
+    if not report:
+        print("MacroScope volume already conforms; no ownership snapshot needed", flush=True)
         return None
     stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
     snapshot = backup_database(db, data / 'backups' / f'pre-ownership-{stamp}.db')
     verify_db(snapshot, snapshot=True)
     files, dirs = inventory(data)
-    for p in files: fix(p)
-    for p in dirs: fix(p, True)
+    for p in files:
+        if needs_change(p): fix(p)
+    for p in dirs:
+        if needs_change(p, True): fix(p, True)
     print('Verified pre-ownership snapshot created:', snapshot.name, flush=True)
     return snapshot
 
@@ -141,7 +178,9 @@ def enforce_no_new_privileges():
 
 def verify_unprivileged_volume(data):
     files, dirs = inventory(data)
-    if any(needs_change(p) for p in files) or any(needs_change(p, True) for p in dirs):
+    report = mismatch_report(files, dirs)
+    report_mismatches(report)
+    if report:
         raise RuntimeError('Volume permissions are not ready for non-root startup')
     verify_db(data / 'macroscope.db')
     # Write access without changing application rows; exercise SQLite WAL locking.
@@ -171,13 +210,28 @@ def main():
         assert_unprivileged()
         enforce_no_new_privileges()
     if railway:
+        if os.getenv('MACROSCOPE_MODE') != 'staging' or os.getenv('MACROSCOPE_CREDENTIAL_UPGRADE') != '1' or os.getenv('MACROSCOPE_ADMIN_SETUP_KEY'):
+            raise RuntimeError('Existing private staging and credential upgrade settings required; admin setup must be disabled')
         if os.getenv('RAILWAY_VOLUME_MOUNT_PATH') != str(MOUNT) or MOUNT.is_symlink() or not MOUNT.is_mount():
             raise RuntimeError('Expected the real mounted /data volume')
+        # Report the mount itself before settings() rejects an unwritable mount.
+        root_report = mismatch_report([], [MOUNT])
+        if root_report:
+            report_mismatches(root_report)
+            raise RuntimeError('Volume permissions are not ready for non-root startup')
         mode, db, _, _ = settings(ROOT)
         if mode != 'staging' or db != MOUNT/'macroscope.db':
             raise RuntimeError('Unexpected staging database path')
         verify_unprivileged_volume(MOUNT)
     # Fixed command, no arbitrary root command execution or privileged listener.
+    assert_unprivileged()
+    status = dict(line.split(':', 1) for line in Path('/proc/self/status').read_text().splitlines() if ':' in line)
+    if status['NoNewPrivs'].strip() != '1':
+        raise RuntimeError('NoNewPrivs verification failed')
+    print('MacroScope startup security:', json.dumps({'uid':os.getuid(),'gid':os.getgid(),
+          'capabilities':{k:status[k].strip() for k in ('CapInh','CapPrm','CapEff','CapAmb')},
+          'no_new_privs':1,'railway_volume_verified':railway,
+          'startup_mode':'controlled-bootstrap' if flag == '1' else 'direct-nonroot'}, sort_keys=True), flush=True)
     print('MacroScope startup verified: uid=10001 gid=10001', flush=True)
     os.execv(sys.executable, [sys.executable, str(ROOT/'server.py')])
 

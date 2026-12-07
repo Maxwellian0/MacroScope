@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from contextlib import closing
 from launch_config import settings, valid_gate, backup_database
+from backup_lifecycle import retention
 import threading, logging
 import moderation as mod
 import intelligence as econ
@@ -568,8 +569,11 @@ def periodic_backups(stop, interval):
             with transaction() as c:
                 c.execute('BEGIN IMMEDIATE');privacy.cleanup(c)
             path=backup_database(DB)
-            # Keep seven daily snapshots on the volume; Railway backups are separate.
-            for old in sorted(path.parent.glob('macroscope-*.db'),reverse=True)[7:]:old.unlink()
+            # Preserve the existing seven-snapshot policy. Migration pruning is opt-in.
+            prune=os.getenv('MACROSCOPE_MIGRATION_BACKUP_PRUNE','0')
+            if prune not in ('0','1'): raise RuntimeError('Invalid migration backup retention flag')
+            report=retention(path.parent,path,enable_migration_prune=prune=='1')
+            logging.info('SQLite backup retention: %s',report)
             logging.info('SQLite backup complete: %s',path.name)
         except Exception:
             logging.exception('SQLite backup failed')

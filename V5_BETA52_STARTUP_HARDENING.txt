@@ -1,0 +1,66 @@
+MacroScope v0.5-beta.5.2 — startup hardening review candidate
+Base: 3d2d22e50dc36c027e48ea47bde11410f02a93ca (beta.5.1)
+Review branch: v0.5-beta5.2-review. DO NOT deploy until CI review and explicit approval.
+
+Railway operational configuration: retain RAILWAY_RUN_UID=0 and
+MACROSCOPE_VOLUME_MIGRATION=1, credential upgrade=1, staging mode, existing
+HTTPS origin/password and disabled admin setup. The application still drops to
+UID/GID 10001 before serving requests. Direct non-root boot is not claimed to
+work on Railway. A previously attempted direct boot failed its permission gate;
+recovery with the two variables succeeded. Preserve the mounted volume and
+one replica. No database schema, web features, MFA, Redis or Resend settings
+are changed by this patch.
+
+1. Bounded structured mismatch diagnostics (only fixed component names or
+   validated generated snapshot names, UID/GID/mode, at most 40 details).
+2. Repair only mismatched objects; skip ownership snapshot on a conforming
+   volume. Any actual permission repair still requires a fresh verified snapshot.
+3. Retain existing seven regular snapshots (by generated timestamp; always
+   preserve newly created snapshot if clock moves backwards). Report migration
+   snapshot counts and eligibility for retention. No migration snapshot pruning
+   by default. Optional MACROSCOPE_MIGRATION_BACKUP_PRUNE=1, requiring a
+   separate approval/retention review, preserves newest two migration snapshots
+   and all <=30 days; prunes only older surplus after a valid regular backup.
+   Quarantine files are never automatically pruned. Independent encrypted
+   backups remain outside this policy. Report-only policy can still grow disk
+   usage; review counts/storage and quarantines manually. Do not enable prune
+   until backup and privacy policies have been agreed.
+4. Exclusive startup recovery: known interrupted standalone partials are renamed
+   to interrupted-*.db.partial in the backup folder, preserving their bytes.
+   A two-link published snapshot pair is accepted only if both names refer to
+   the same regular inode, link count exactly two, no sidecars, and integrity
+   check passes. Only the redundant temporary name is removed. Unknown objects,
+   symlinks, extra hardlinks, sidecars and quarantine collisions fail closed;
+   manual inspection is required, not deletion. Snapshot creation now fsyncs the
+   completed file and parent directory. Never run recovery concurrently with
+   another database writer or manual backup. No actual backup is restored.
+5. Privileged startup imports stdlib-only storage helpers, not the HTTP gate
+   or server/authentication/infrastructure modules. Existing no-symlink and
+   validated-object rules, credential checks and fail-closed mount guard remain.
+6. Structured startup report verifies UID/GID, four capability sets, NoNewPrivs,
+   startup mode and volume verification before exec. No secrets in the report.
+7. New disposable tests exercise partials, hardlink pairs, invalid entries,
+   collisions, repeated ownership repair, retention and real privilege drop;
+   retain existing full regression and actual mounted container checks.
+8. CI retains commit, Dockerfile/requirements hashes, image ID, runtime package
+   inventory and application source hashes, strict high/critical Trivy JSON
+   report (14-day artifact). Pinned base digest and dependency versions remain;
+   apk upgrade and package downloads are not immutable inputs. This improves
+   traceability, NOT bit-for-bit reproducibility or a scan of the private Railway
+   image. After approved deployment, run python /app/image_inventory.py via
+   SSH and compare with the CI artifact. Capture Railway build manifest digest.
+   Any differences require separate vulnerability assessment. Matching package
+   inventories do not prove matching image bytes. Exact-image scan requires
+   authorised access to the private registry or a separately approved immutable
+   image-promotion pipeline; neither is implemented/available here.
+
+Review workflow: upload root files to review branch, replace existing
+.github/workflows/beta1-regression.yml, verify all 3 CI jobs and actual logs.
+Do not merge into launch or change Railway source. Check artifact report.
+Before any later deployment: verify latest backup is independently encrypted,
+check volume/storage, confirm current live revision, inspect changeset, retain
+bootstrap variables and all existing credentials. After approved deployment,
+check startup security report, mismatch diagnostics, backups, database integrity,
+admin login, HTTP 401 in incognito, existing content and new write, mobile.
+If startup refuses: inspect logs and preserve data. Do not weaken permission
+checks, restore an older database or remove the bootstrap flags automatically.
