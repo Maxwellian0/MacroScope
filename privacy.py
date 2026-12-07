@@ -99,6 +99,7 @@ def cleanup(c,now=None):
     result={}
     for table in ('sessions','account_challenges','account_mfa_pending'):
         result[table]=c.execute(f'DELETE FROM {table} WHERE expires<=?',(now,)).rowcount
+    result['account_mail_budget']=c.execute('DELETE FROM account_mail_budget WHERE started<=?',(now-recovery.MAIL_WINDOW,)).rowcount
     cutoff=datetime.fromtimestamp(now-30*86400,timezone.utc).isoformat()
     result['sentiment']=c.execute('DELETE FROM sentiment WHERE updated<?',(cutoff,)).rowcount
     return result

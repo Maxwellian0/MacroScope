@@ -7,6 +7,7 @@ import server as s
 import test_v5_staging as base
 class FakeMail:
     def __init__(self):self.messages=[]
+    def allows(self,email):return True
     def enqueue(self,*args):self.messages.append(args);return True
 class RecoveryTests(base.StagingTests):
     def setUp(self):

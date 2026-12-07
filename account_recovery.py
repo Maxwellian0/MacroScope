@@ -7,6 +7,10 @@ import moderation as mod
 EMAIL = re.compile(r'[A-Za-z0-9.!#$%&\'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\Z')
 CODE = re.compile(r'[A-Za-z0-9_-]{43}\Z')
 MFA_CODE = re.compile(r'[0-9]{6}\Z')
+MAIL_DAILY_LIMIT = 20
+MAIL_WINDOW = 86400
+MAIL_QUEUE_AGE = 30
+MAIL_COOLDOWN = 60
 GENERIC = 'If an eligible verified account exists, a recovery code will be sent.'
 
 
@@ -16,6 +20,8 @@ def init(c):
     c.execute('CREATE TABLE IF NOT EXISTS account_mfa(name TEXT PRIMARY KEY, secret BLOB NOT NULL, last_step INTEGER NOT NULL)')
     c.execute('CREATE TABLE IF NOT EXISTS account_mfa_pending(name TEXT PRIMARY KEY, secret BLOB NOT NULL, credential TEXT NOT NULL, expires REAL NOT NULL)')
     c.execute('CREATE TABLE IF NOT EXISTS account_recovery_codes(name TEXT, digest TEXT, PRIMARY KEY(name,digest))')
+    # A single bounded, non-identifying quota row; persists through restarts.
+    c.execute('CREATE TABLE IF NOT EXISTS account_mail_budget(id INTEGER PRIMARY KEY CHECK(id=1), started REAL NOT NULL, used INTEGER NOT NULL CHECK(used>=0))')
 
 
 def email_address(value):
@@ -36,6 +42,26 @@ def issue(c,name,purpose,email,credential,ttl):
     c.execute('DELETE FROM account_challenges WHERE expires<=?',(time.time(),))
     c.execute('INSERT OR REPLACE INTO account_challenges VALUES(?,?,?,?,?,?)',(name,purpose,digest(code),email,digest(credential),time.time()+ttl))
     return code
+
+
+def reserve_mail(c, now=None):
+    """Charge a delivery attempt in the same write transaction as token issuance.
+    One designated mailbox in this phase; no addresses or tokens in quota state.
+    A backwards clock jump does not reset the budget.
+    """
+    now=time.time() if now is None else now
+    row=c.execute('SELECT started,used FROM account_mail_budget WHERE id=1').fetchone()
+    if row is None or now>=row[0]+MAIL_WINDOW:
+        c.execute('INSERT INTO account_mail_budget VALUES(1,?,1) ON CONFLICT(id) DO UPDATE SET started=excluded.started,used=1',(now,))
+        return True
+    if row[1]>=MAIL_DAILY_LIMIT:return False
+    c.execute('UPDATE account_mail_budget SET used=used+1 WHERE id=1')
+    return True
+
+
+def recent_challenge(c,name,purpose,credential,ttl):
+    row=c.execute('SELECT credential,expires FROM account_challenges WHERE name=? AND purpose=?',(name,purpose)).fetchone()
+    return bool(row and row['credential']==digest(credential) and row['expires']>time.time()+ttl-MAIL_COOLDOWN)
 
 
 def challenge(c,name,purpose,code,credential):
@@ -118,7 +144,7 @@ def rotate_codes(c,name):
 
 def status(c,name,mail,box):
     email=c.execute('SELECT email FROM account_emails WHERE name=?',(name,)).fetchone()
-    return {'emailAvailable':mail is not None,'email':email[0] if email else None,'mfaAvailable':box is not None,'mfaEnabled':enabled(c,name),'recoveryCodes':c.execute('SELECT COUNT(*) FROM account_recovery_codes WHERE name=?',(name,)).fetchone()[0],'sessions':c.execute('SELECT COUNT(*) FROM sessions WHERE name=? AND expires>?',(name,time.time())).fetchone()[0],'emailRecoveryAllowed':mod.role(c,name)=='member' and not enabled(c,name)}
+    return {'emailAvailable':mail is not None,'emailTestOnly':mail is not None,'email':email[0] if email else None,'mfaAvailable':box is not None,'mfaEnabled':enabled(c,name),'recoveryCodes':c.execute('SELECT COUNT(*) FROM account_recovery_codes WHERE name=?',(name,)).fetchone()[0],'sessions':c.execute('SELECT COUNT(*) FROM sessions WHERE name=? AND expires>?',(name,time.time())).fetchone()[0],'emailRecoveryAllowed':mod.role(c,name)=='member' and not enabled(c,name)}
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -126,24 +152,38 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class Resend:
-    """Bounded volatile queue: no plaintext code in DB or application logs. No retries."""
-    def __init__(self,key,sender):
-        self.key=key;self.sender=sender;self.jobs=queue.Queue(maxsize=32)
+    """Staging-only, single-recipient, bounded volatile delivery queue. No retries."""
+    def __init__(self,key,sender,recipient):
+        self.key=key;self.sender=sender;self.recipient=email_address(recipient)
+        self.jobs=queue.Queue(maxsize=32)
         threading.Thread(target=self.run,daemon=True).start()
+    def allows(self,email):
+        return isinstance(email,str) and email==self.recipient
     def enqueue(self,email,purpose,code):
-        try:self.jobs.put_nowait((email,purpose,code));return True
+        if not self.allows(email) or purpose not in ('verify','reset') or not isinstance(code,str) or not CODE.fullmatch(code):return False
+        try:self.jobs.put_nowait((time.monotonic()+MAIL_QUEUE_AGE,email,purpose,code));return True
         except queue.Full:return False
+    def deliver(self,job):
+        deadline,email,purpose,code=job
+        if time.monotonic()>=deadline or not self.allows(email) or purpose not in ('verify','reset') or not isinstance(code,str) or not CODE.fullmatch(code):return 'discarded'
+        label='email verification' if purpose=='verify' else 'password recovery'
+        data={'from':self.sender,'to':[email],'subject':'MacroScope '+label,'text':f'Your MacroScope {label} code is:\n\n{code}\n\nEnter it only on the MacroScope site. Never share it. If you did not request this, ignore this email.'}
+        req=urllib.request.Request('https://api.resend.com/emails',data=json.dumps(data).encode(),headers={'Authorization':'Bearer '+self.key,'Content-Type':'application/json','User-Agent':'MacroScope/0.5-beta6-phase1'},method='POST')
+        # Fixed HTTPS endpoint, certificate verification, no redirects or environment proxies.
+        with urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect()).open(req,timeout=10) as response:
+            if not 200<=response.status<300:raise RuntimeError('Unexpected email API status')
+            # Acceptance is not delivery. Never log provider body or identifiers.
+            response.read(4096)
+        return 'accepted'
     def run(self):
+        import logging
         while True:
-            email,purpose,code=self.jobs.get()
+            job=self.jobs.get()
             try:
-                label='email verification' if purpose=='verify' else 'password recovery'
-                data={'from':self.sender,'to':[email],'subject':'MacroScope '+label,'text':f'Your MacroScope {label} code is:\n\n{code}\n\nEnter it only on the MacroScope site. Never share it. If you did not request this, ignore this email.'}
-                req=urllib.request.Request('https://api.resend.com/emails',data=json.dumps(data).encode(),headers={'Authorization':'Bearer '+self.key,'Content-Type':'application/json','User-Agent':'MacroScope/0.5-beta2.1'},method='POST')
-                with urllib.request.build_opener(NoRedirect()).open(req,timeout=10) as response:response.read(4096)
+                outcome=self.deliver(job)
+                logging.info('Transactional email outcome: %s',outcome)
             except Exception:
-                # Do not log addresses, codes, credentials or provider response bodies.
-                import logging;logging.warning('Transactional email delivery failed; user may request another code.')
+                logging.warning('Transactional email delivery failed; user may request another code.')
             finally:self.jobs.task_done()
 
 
@@ -155,10 +195,14 @@ def configure(c,env=None):
         if box is None:raise ValueError('MFA key is required for existing enrolled accounts')
         try:box.decrypt(row[0])
         except InvalidToken:raise ValueError('MFA encryption key does not match existing records') from None
-    api=env.get('MACROSCOPE_RESEND_API_KEY','');sender=env.get('MACROSCOPE_EMAIL_FROM','')
-    if bool(api)!=bool(sender):raise ValueError('Configure both email API key and sender, or neither')
-    if sender:email_address(sender)
-    return (Resend(api,sender) if api else None),box
+    api=env.get('MACROSCOPE_RESEND_API_KEY','');sender=env.get('MACROSCOPE_EMAIL_FROM','');recipient=env.get('MACROSCOPE_EMAIL_TEST_RECIPIENT','')
+    if not any((api,sender,recipient)):return None,box
+    if not all((api,sender,recipient)):raise ValueError('Configure email API key, sender and test recipient together, or omit all three')
+    if env.get('MACROSCOPE_MODE')!='staging':raise ValueError('Email delivery is restricted to private staging in this increment')
+    if sender!='onboarding@resend.dev':raise ValueError('Use the restricted Resend test sender in this increment')
+    if not re.fullmatch(r'[A-Za-z0-9_-]{8,512}',api):raise ValueError('Invalid email API credential format')
+    recipient=email_address(recipient)
+    return Resend(api,sender,recipient),box
 
 
 def handle(c,user,d,mail,box):
@@ -169,15 +213,12 @@ def handle(c,user,d,mail,box):
         name=d.get('name')
         if not isinstance(name,str) or not re.fullmatch(r'[A-Za-z0-9_]{3,30}',name):raise ValueError('Invalid username.')
         row=c.execute('SELECT u.*,e.email FROM users u JOIN account_emails e ON e.name=u.name WHERE u.name=?',(name,)).fetchone()
-        eligible=row is not None and mod.role(c,name)=='member' and not enabled(c,name)
+        eligible=row is not None and mod.role(c,name)=='member' and not enabled(c,name) and mail.allows(row['email'])
         if action=='reset_start':
             delivery=None
             if eligible:
-                # Keep a recently issued reset code valid during repeated requests.
-                # Persist the cooldown in SQLite so a restart does not bypass it.
-                pending=c.execute('SELECT email,credential,expires FROM account_challenges WHERE name=? AND purpose=?',(name,'reset')).fetchone()
-                recent=(pending is not None and pending['email']==row['email'] and pending['credential']==digest(row['hash']) and pending['expires']>time.time()+840)
-                if not recent:
+                # A blocked request leaves any previously issued code intact.
+                if not recent_challenge(c,name,'reset',row['hash'],900) and reserve_mail(c):
                     code=issue(c,name,'reset',row['email'],row['hash'],900)
                     delivery=(row['email'],'reset',code)
             return {'message':GENERIC},delivery,False
@@ -187,6 +228,7 @@ def handle(c,user,d,mail,box):
         salt,record=sec.new_record(d.get('new_password'))
         c.execute('UPDATE users SET salt=?,hash=? WHERE name=?',(salt,record,name))
         c.execute('DELETE FROM account_challenges WHERE name=?',(name,))
+        c.execute('DELETE FROM account_mfa_pending WHERE name=?',(name,))
         sec.revoke_all(c,name)
         return {'message':'Password reset. Sign in again.'},None,True
     if not user:raise PermissionError('Sign in first.')
@@ -196,11 +238,15 @@ def handle(c,user,d,mail,box):
     if action=='verify_start':
         if mail is None:raise ValueError('Email verification is not configured.')
         email=email_address(d.get('email'))
+        if not mail.allows(email):raise ValueError('Email delivery is restricted to the designated staging test mailbox.')
+        if recent_challenge(c,user,'verify',row['hash'],1800):raise ValueError('A verification code was recently requested. Wait before requesting another.')
+        if not reserve_mail(c):raise ValueError('Staging email budget reached. Try again later.')
         code=issue(c,user,'verify',email,row['hash'],1800)
         return {'message':'Verification requested. Check your inbox.'},(email,'verify',code),False
     if action=='verify_finish':
         if mail is None:raise ValueError('Email verification is not configured.')
         proof=challenge(c,user,'verify',d.get('code'),row['hash'])
+        if not mail.allows(proof['email']):raise ValueError('Invalid or expired code.')
         try:c.execute('INSERT INTO account_emails VALUES(?,?) ON CONFLICT(name) DO UPDATE SET email=excluded.email',(user,proof['email']))
         except sqlite3.IntegrityError:raise ValueError('This address cannot be associated with your account.') from None
         c.execute('DELETE FROM account_challenges WHERE name=?',(user,))

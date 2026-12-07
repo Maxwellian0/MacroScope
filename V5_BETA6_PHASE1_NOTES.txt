@@ -1,0 +1,66 @@
+MacroScope v0.5-beta.6 Phase 1 — Restricted staging email and account recovery
+Base: 3c5255a1c3550d18d3d6218ff67356a8d01baf72 (beta.5.2)
+Review branch: v0.5-beta6-phase1-review
+Review candidate only. Do not deploy or configure credentials without explicit approval.
+
+Changes: application-level single-recipient staging restriction, 20 delivery attempts
+per anchored 24h quota window (one non-identifying SQLite row), per-account/purpose
+60-second challenge cooldown, bounded volatile queue and maximum queue wait 30s,
+fixed HTTPS endpoint with certificate validation, no redirects or environment proxies,
+coarse acceptance/failure/discard logs. No automatic retries. Quota charged only
+for eligible token issuance, in same transaction; a blocked request does not replace
+an existing token. Expired quota row removed during existing periodic cleanup.
+An interrupted process or provider failure can lose a queued message; acceptance
+is not inbox delivery. Queue age check does not re-check database token validity
+at delivery time, so a recently invalidated code may still arrive but cannot be used.
+The quota is a fixed window anchored to first accepted request, not sliding 24h.
+Rate limits and quota can be exhausted by a staging user; public abuse resistance
+and timing indistinguishability are not established. Existing 60s reset cooldown
+still permits a later reset request to replace a token. Public use not approved.
+
+Config: all three email settings omitted disables mail; otherwise all three required:
+MACROSCOPE_RESEND_API_KEY (sending-only secret), MACROSCOPE_EMAIL_FROM exactly
+onboarding@resend.dev, MACROSCOPE_EMAIL_TEST_RECIPIENT (the operator's own
+registered Resend email, normalised as in existing address policy). Staging mode
+required. Never paste keys in chat, GitHub, logs, or screenshots. Do not configure
+MACROSCOPE_MFA_KEY in Phase 1. Keep all existing bootstrap and staging variables.
+No network call is made by new tests. No real email was sent. No custom domain
+needed for this restricted trial. Real multi-recipient delivery needs verified
+sending domain, reviewed allowlist removal, legal and privacy review, provider
+retention/DPA and delivery/abuse controls. Review provider settings for tracking.
+
+Schema: additive account_mail_budget table; no deletion of existing user records.
+Existing email, challenge, MFA and session tables preserved. Password reset now
+clears pending MFA setup as well as revoking sessions and challenges. Existing
+privileged/MFA email-only reset ban preserved. Existing challenge expiry and
+credential binding preserved; old codes for a recipient no longer permitted cannot
+be redeemed. No changes to main credentials or MFA implementation. Do not roll
+back to an MFA-unaware build after future enrollment.
+
+Test results locally: 26 targeted unittest executions passed in each credential
+mode (52 total, zero failures); 13 new tests plus 13 existing HTTP recovery and
+inherited staging tests per mode. Tests run using installed cryptography 46.0.4
+and uvicorn 0.48.0, not the pinned CI versions. Full ASGI regression attempted in
+both modes but exceeded local tool execution limit; NOT certified. Workflow YAML
+parse and homepage JavaScript syntax passed. Require full CI jobs including actual
+Redis test fixture, Alpine build, vulnerability scan and image evidence. Existing
+unclosed SQLite warnings remain. No independent penetration test or exact live
+Railway image scan completed.
+
+Deployment sequence only after approval: (1) upload patch and update workflow on
+review branch, verify exact commit and full CI, (2) fresh encrypted backup,
+(3) deploy code with mail disabled, verify existing acceptance checks and startup,
+(4) independently approve adding all three variables together with same pinned
+commit and unchanged staging/bootstrap config, (5) use one disposable ordinary
+member, not sole admin: verify the designated mailbox, test actual email recovery,
+wrong/expired/used codes, previous session invalidation, password/login and posts
+preserved; test denied recipient using synthetic address without real sends, and
+verify generic reset response for nonexistent account. Because verified emails are
+unique, do not attach the test address to the sole admin or another account first.
+Do not create unnecessary test accounts or send repeatedly to exhaust quota on live
+staging. Retain independent encrypted backups and check logs for coarse outcomes
+only; never send email contents or screenshots with codes/credentials. Test
+provider acceptance vs actual delivery separately. Disable mail by removing all
+three settings together only after approval if recovery is needed; preserve data.
+
+No Railway settings, live database changes or provider activations made.
