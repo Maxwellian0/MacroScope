@@ -1,7 +1,7 @@
 name: MacroScope regression
 on:
   push:
-    branches: ['v0.5-beta1-review', 'v0.5-beta2-review', 'v0.5-beta2.1-review', 'v0.5-beta3-review', 'v0.5-beta4-review', 'v0.5-beta5-review', 'v0.5-beta5-volume-review', 'v0.5-launch']
+    branches: ['v0.5-beta1-review', 'v0.5-beta2-review', 'v0.5-beta2.1-review', 'v0.5-beta3-review', 'v0.5-beta4-review', 'v0.5-beta5-review', 'v0.5-beta5-volume-review', 'v0.5-beta5.1-review', 'v0.5-launch']
   workflow_dispatch:
 permissions:
   contents: read
@@ -58,11 +58,17 @@ jobs:
         run: |
           python -m pip install pip-audit
           python -m pip_audit -r requirements.txt --strict
+      - name: Railway Dockerfile compatibility guard
+        run: python -m unittest -v test_v5_builder_compat
       - name: Build disposable image
         id: image_build
         run: |
           docker build --pull -t macroscope-review:ci .
           docker image inspect macroscope-review:ci --format 'Image ID: {{.Id}} | Architecture: {{.Architecture}} | User: {{.Config.User}}'
+      - name: Verify installed packages and non-root image defaults
+        run: |
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+            macroscope-review:ci python -c 'import os, pathlib, importlib.metadata as m, importlib.util as u; p=pathlib.Path("/app"); assert (os.getuid(),os.getgid())==(10001,10001); assert p.stat().st_uid==0 and not os.access(p,os.W_OK); assert (p/"volume_startup.py").stat().st_uid==0 and not os.access(p/"volume_startup.py",os.W_OK); assert all(m.version(n)==v for n,v in (s.split("==") for s in (p/"requirements.txt").read_text().splitlines() if s.strip())); assert all(u.find_spec(n) is None for n in ("pip","setuptools","wheel","ensurepip")); assert not pathlib.Path("/wheels").exists(); print("Pinned dependencies, non-root defaults and runtime package-tool removal passed")'
       - name: Alpine runtime compatibility (both credential modes, no network)
         run: |
           set -eu
