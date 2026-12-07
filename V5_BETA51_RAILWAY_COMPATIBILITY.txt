@@ -1,0 +1,41 @@
+MacroScope v0.5-beta.5.1 — Railway builder compatibility review
+Base: 970e43a462d3183113982c26c42c064bbf5f3cfa
+Review branch: v0.5-beta5.1-review
+
+Failure on 7 December 2026: Railway deployment 98f71cd7-e48e-4312-90ef-770134a2c425
+failed at BUILD_IMAGE, Dockerfile line 15: RUN --mount=type=bind is not supported
+by this Railway builder. No runtime logs; beta.2 deployment remained successful.
+
+Patch: eliminate wheel staging/bind mount entirely. Use ordinary single-stage
+Dockerfile RUN to install the unchanged pinned requirements using binary-only wheels,
+no pip cache, pip check, removal of pip/setuptools/wheel and ensurepip. Keep the exact
+pinned Alpine Python base, signed apk upgrade, explicit app file COPY list, /data
+permissions, USER 10001:10001, and fixed volume_startup.py command. No application,
+requirements, database schema, startup migration, auth, privacy or staging changes.
+This intentionally uses the configured package index at build time instead of an offline
+wheel stage. Requirements pin versions but not wheel hashes. The rebuilt image needs
+its own audit; do not equate a source pin with a reproducible image digest.
+
+Local preparation checks: six source guard unit tests passed; workflow YAML parsed;
+strict Trivy scan settings and mounted-volume tests retained. Docker is unavailable in
+this environment, so no new image build, actual Railway validation or vulnerability scan
+has been completed locally. The guard prohibits RUN mounts for this release; it is not
+a complete Dockerfile parser or Railway emulator.
+
+Upload Dockerfile, test_v5_builder_compat.py and this note to the review branch root.
+Replace ONLY .github/workflows/beta1-regression.yml with the included workflow.
+Do not merge or alter the live service. CI runs all previous regression, Redis, browser
+storage, Alpine and root-owned volume tests, new builder guard, installed package
+version/non-root/default runtime tool checks, and strict high/critical Trivy scan.
+Review actual CI logs and findings for new commit. Current Railway source is pinned to
+failed beta.5 commit; two temporary variables are already applied to service config.
+Existing successful beta.2 runtime has not migrated. Do not click Redeploy/Rollback.
+
+After fresh approval: verify CI, unchanged volume, staging flags, active admin and
+independent encrypted backup freshness. Pin Railway to the exact new tested commit
+in a staged change; preserve MACROSCOPE_VOLUME_MIGRATION=1 and RAILWAY_RUN_UID=0
+for initial migration. Do not change public access, email, MFA or Redis. Review changeset
+before deploy. Verify actual build, pre-ownership snapshot, application PID UID/GID
+10001, zero capabilities, NoNewPrivs=1, health, staging 401 and live admin/data.
+Only after acceptance and separate approval remove temporary flags via redeploy.
+Do not auto-restore database or downgrade if startup fails. Preserve current DB and logs.

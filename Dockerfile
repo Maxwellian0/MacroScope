@@ -1,9 +1,4 @@
-# Review candidate: the strict image scan remains the deployment gate.
-FROM python:3.13.18-alpine3.24@sha256:bbc0290146ebe0a8b9a8ed07d3f2c7bdeb4d917fc93300a4e47490c8b5a11b48 AS wheels
-WORKDIR /build
-COPY requirements.txt ./
-RUN python -m pip download --only-binary=:all: --dest /wheels -r requirements.txt
-
+# Beta.5.1: Railway V3 builder compatibility; strict CI scan remains required.
 FROM python:3.13.18-alpine3.24@sha256:bbc0290146ebe0a8b9a8ed07d3f2c7bdeb4d917fc93300a4e47490c8b5a11b48
 WORKDIR /app
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
@@ -11,9 +6,9 @@ ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 # No vulnerability exclusions; final image must pass the same strict scan.
 RUN apk upgrade --no-cache
 COPY requirements.txt ./
-# BuildKit mounts keep wheels out of runtime image layers. Runtime does not use pip.
-RUN --mount=type=bind,from=wheels,source=/wheels,target=/wheels,ro \
-    python -m pip install --no-cache-dir --no-index --only-binary=:all: --find-links=/wheels -r requirements.txt \
+# Install pinned binary wheels directly, without a persistent wheel/cache layer.
+# Railway V3 rejects Dockerfile RUN bind mounts. Runtime does not use pip.
+RUN python -m pip install --no-cache-dir --only-binary=:all: -r requirements.txt \
     && python -m pip check \
     && python -m pip uninstall -y setuptools wheel pip \
     && rm -rf /usr/local/lib/python3.13/ensurepip
