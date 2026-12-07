@@ -92,5 +92,41 @@ const input=(name)=>{const tag=ctx.body.match(new RegExp('<input[^>]*\\bname="'+
   assert.match(source,/\.topbar #nav\.mobile-nav-open\{display:grid\}/);
   assert.match(source,/\.brand-row #authBtn\{[^}]*text-overflow:ellipsis/);
   console.log('Phase 1.3 mobile header reparenting, navigation state and search focus styling regression passed.');
+  const searchStart=source.indexOf("let searchReturnPage="),searchEnd=source.indexOf("function match(item)",searchStart);
+  assert.ok(searchStart>=0&&searchEnd>searchStart);
+  const inputNode={value:'',focus(){}},heading={focus(){this.focused=true}};
+  const searchCtx=vm.createContext({
+    state:{prefs:{regions:['China'],topics:['Trade']},posts:[{title:'UK inflation discussion',body:'Consumer prices',author:'fixture',region:'United Kingdom',topic:'Inflation',comments:[{body:'Wage growth',author:'member'}]}]},
+    regions:['United Kingdom','China','United States'],navigation:[['home','Overview'],['data','Explore economies'],['news','Economic feed']],
+    newsItems:[{title:'UK CPI inflation',summary:'December prices',region:'United Kingdom',topics:['Inflation'],source:'ONS',url:'https://example.test/1'}],
+    archiveItems:[{title:'UK CPI inflation',topics:['Inflation'],url:'https://example.test/1'},{title:'Historic UK CPI',topics:['Inflation'],url:'https://example.test/2'}],
+    questions:[{title:'Will UK CPI fall?',rule:'Inflation below two percent',region:'United Kingdom',topic:'Inflation'}],
+    page:'home',query:'',online:false,archiveStatus:'Fixture archive',dataRegion:'China',exploreMode:'production',
+    esc:ctx.esc,uniqueNews:items=>[...new Map(items.map(x=>[x.url,x])).values()],story:x=>'<p>'+x.title+'</p>',post:x=>'<p>'+x.title+'</p>',question:x=>'<p>'+x.title+'</p>',
+    $:id=>id==='search'?inputNode:heading,render:()=>{},toggleMenu:()=>{},navigate:p=>{searchCtx.page=p;searchCtx.query='';inputNode.value=''},loadArchive:async()=>{searchCtx.loads=(searchCtx.loads||0)+1}
+  });
+  vm.runInContext(source.slice(searchStart,searchEnd),searchCtx);
+  const runSearch=code=>vm.runInContext(code,searchCtx);
+  let found=runSearch("searchIndexResults('  uk   CPI ')");assert.equal(found.news.length,1);assert.equal(found.archive.length,1);assert.equal(found.forecasts.length,1);
+  assert.equal(runSearch("searchIndexResults('UK').economies[0]"),'United Kingdom');
+  assert.equal(runSearch("searchIndexResults('USA').economies[0]"),'United States');
+  assert.equal(runSearch("searchIndexResults('ONS').news.length"),1);
+  assert.equal(runSearch("searchIndexResults('wage growth').discussions.length"),1);
+  assert.equal(runSearch("searchIndexResults('explore economies').sections[0][0]"),'data');
+  assert.equal(runSearch("searchIndexResults('UK inflation').discussions.length"),1);
+  assert.equal(runSearch("searchIndexResults('UK CPI').archive.some(x=>x.url==='https://example.test/1')"),false);
+  assert.equal(runSearch("Object.values(searchIndexResults('   ')).flat().length"),0);
+  assert.equal(runSearch("Object.values(searchIndexResults('zzzxxyy')).flat().length"),0);
+  runSearch("updateGlobalSearch(' UK CPI ')");assert.equal(searchCtx.page,'search');assert.equal(searchCtx.query,'UK CPI');
+  assert.match(runSearch('globalSearchPage()'),/3 matching results/);assert.match(runSearch('globalSearchPage()'),/Latest news/);assert.match(runSearch('globalSearchPage()'),/News archive/);assert.match(runSearch('globalSearchPage()'),/Forecasts/);
+  runSearch("updateGlobalSearch('zzzxxyy')");assert.match(runSearch('globalSearchPage()'),/No matching results/);
+  runSearch("updateGlobalSearch('growth & trade')");assert.match(runSearch('globalSearchPage()'),/growth &amp; trade/);
+  runSearch("clearGlobalSearch()");assert.equal(searchCtx.page,'home');assert.equal(searchCtx.query,'');
+  searchCtx.page='data';runSearch("updateGlobalSearch('China')");runSearch("updateGlobalSearch(' ')");assert.equal(searchCtx.page,'data');
+  runSearch("searchEconomy(0)");assert.equal(searchCtx.dataRegion,'United Kingdom');assert.equal(searchCtx.exploreMode,'indicators');assert.equal(searchCtx.page,'data');
+  inputNode.value='UK';searchCtx.submitGlobalSearch({preventDefault(){}});assert.equal(heading.focused,true);
+  runSearch('clearGlobalSearch()');searchCtx.online=true;runSearch("updateGlobalSearch('UK')");runSearch("updateGlobalSearch('UK CPI')");assert.equal(searchCtx.loads,1);await Promise.resolve();await Promise.resolve();
+  assert.match(source,/<form class="search" role="search"/);assert.match(source,/search:globalSearchPage/);assert.match(source,/compositionend/);
+  console.log('Phase 1.4 cross-section search regression passed.');
   console.log('Phase 1.1 account form and autofill semantics regression passed (mocked DOM and server; not a real password manager test).');
 })().catch(err=>{console.error(err);process.exitCode=1});
