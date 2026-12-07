@@ -60,5 +60,37 @@ const input=(name)=>{const tag=ctx.body.match(new RegExp('<input[^>]*\\bname="'+
   ctx.api=async()=>{throw Error('offline')};ctx.body='unchanged';await run('privacyDialog()');assert.equal(ctx.body,'unchanged');assert.equal(ctx.message,'offline');
   assert.match(source,/\.privacy-sections\{display:grid/);
   console.log('Phase 1.2 privacy centre rendering and conditional-action regression passed.');
+  // Exercise the actual responsive-header functions with a minimal DOM model.
+  const navStart=source.indexOf('function toggleMenu('),navEnd=source.indexOf('\n',source.indexOf('function bindMobileHeader(',navStart));
+  assert.ok(navStart>=0&&navEnd>navStart);
+  class Element {
+    constructor(id){this.id=id;this.children=[];this.parentElement=null;this.attrs={};this.classes=new Set();this.classList={contains:c=>this.classes.has(c),toggle:(c,v)=>{if(v)this.classes.add(c);else this.classes.delete(c)}}}
+    append(n){this.insertBefore(n,null)}
+    insertBefore(n,before){if(n.parentElement)n.parentElement.children.splice(n.parentElement.children.indexOf(n),1);const i=before===null?this.children.length:this.children.indexOf(before);assert.ok(i>=0);this.children.splice(i,0,n);n.parentElement=this}
+    querySelector(selector){return this.children.find(n=>n.id===selector)||null}
+    contains(n){return n===this||this.children.some(c=>c.contains(n))}
+    setAttribute(k,v){this.attrs[k]=v}
+    focus(){doc.activeElement=this}
+  }
+  const nodes=Object.fromEntries(['sidebar','.brand-row','.sidebar-footer','.topbar','.top-right','.primary','status','authBtn','menuToggle','nav','searchWrap','search'].map(id=>[id,new Element(id)]));
+  const n=id=>nodes[id];
+  n('sidebar').append(n('.brand-row'));n('.brand-row').append(n('menuToggle'));n('sidebar').append(n('nav'));n('sidebar').append(n('.sidebar-footer'));
+  n('.topbar').append(n('searchWrap'));n('searchWrap').append(n('search'));n('.topbar').append(n('.top-right'));n('.top-right').append(n('status'));n('.top-right').append(n('authBtn'));n('.top-right').append(n('.primary'));
+  const doc={activeElement:null,querySelector:n};let change;const media={matches:true,addEventListener:(type,fn)=>{assert.equal(type,'change');change=fn}};
+  const headerCtx=vm.createContext({$:n,document:doc,matchMedia:q=>{assert.equal(q,'(max-width:720px)');return media}});
+  vm.runInContext(source.slice(navStart,navEnd),headerCtx);
+  headerCtx.bindMobileHeader();
+  assert.equal(n('authBtn').parentElement,n('.brand-row'));assert.equal(n('menuToggle').parentElement,n('.top-right'));assert.equal(n('nav').parentElement,n('.topbar'));
+  assert.deepEqual(n('.topbar').children.map(x=>x.id),['.top-right','searchWrap','nav']);
+  assert.deepEqual(n('.top-right').children.map(x=>x.id),['status','menuToggle','.primary']);
+  assert.equal(n('menuToggle').attrs['aria-expanded'],'false');headerCtx.toggleMenu(true);assert.equal(n('nav').classes.has('mobile-nav-open'),true);assert.equal(n('menuToggle').attrs['aria-expanded'],'true');
+  n('authBtn').focus();change({matches:false});assert.equal(n('authBtn').parentElement,n('.top-right'));assert.equal(n('menuToggle').parentElement,n('.brand-row'));assert.equal(n('nav').parentElement,n('sidebar'));assert.equal(n('nav').classes.has('mobile-nav-open'),false);assert.equal(doc.activeElement,n('authBtn'));
+  assert.deepEqual(n('.topbar').children.map(x=>x.id),['searchWrap','.top-right']);
+  change({matches:true});change({matches:true});assert.equal(n('.brand-row').children.filter(x=>x.id==='authBtn').length,1);assert.equal(n('.topbar').children.filter(x=>x.id==='nav').length,1);
+  assert.match(source,/\.search #search:focus,\.search #search:focus-visible\{outline:none!important;box-shadow:none\}/);
+  assert.match(source,/\.search:focus-within\{outline:2px solid var\(--accent\);outline-offset:2px\}/);
+  assert.match(source,/\.topbar #nav\.mobile-nav-open\{display:grid\}/);
+  assert.match(source,/\.brand-row #authBtn\{[^}]*text-overflow:ellipsis/);
+  console.log('Phase 1.3 mobile header reparenting, navigation state and search focus styling regression passed.');
   console.log('Phase 1.1 account form and autofill semantics regression passed (mocked DOM and server; not a real password manager test).');
 })().catch(err=>{console.error(err);process.exitCode=1});
