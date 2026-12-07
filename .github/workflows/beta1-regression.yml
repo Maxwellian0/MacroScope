@@ -1,7 +1,7 @@
 name: MacroScope regression
 on:
   push:
-    branches: ['v0.5-beta1-review', 'v0.5-beta2-review', 'v0.5-beta2.1-review', 'v0.5-beta3-review', 'v0.5-beta4-review', 'v0.5-beta5-review', 'v0.5-beta5-volume-review', 'v0.5-beta5.1-review', 'v0.5-beta5.2-review', 'v0.5-beta6-phase1-review', 'v0.5-launch']
+    branches: ['v0.5-beta1-review', 'v0.5-beta2-review', 'v0.5-beta2.1-review', 'v0.5-beta3-review', 'v0.5-beta4-review', 'v0.5-beta5-review', 'v0.5-beta5-volume-review', 'v0.5-beta5.1-review', 'v0.5-beta5.2-review', 'v0.5-beta6-phase1-review', 'v0.5-beta6-phase1.1-review', 'v0.5-launch']
   workflow_dispatch:
 permissions:
   contents: read
@@ -37,6 +37,7 @@ jobs:
         env:
           MACROSCOPE_TEST_REDIS_URL: redis://127.0.0.1:${{ job.services.redis.ports[6379] }}
       - run: node test_v5_beta3_storage.js
+      - run: node test_v5_beta6_phase11_ui.js
       - name: Check HTML script syntax
         run: |
           python - <<'PY'
