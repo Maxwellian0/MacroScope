@@ -321,18 +321,80 @@ def publisher_progress(c,schema='history'):
         out.append({'publisher':label,'stored':count,'completedYears':sum(bool(p[3]) for p in periods),'periods':[{'year':p[0],'month':p[1],'offset':p[2],'complete':bool(p[3])} for p in periods],'cooldownUntil':pause[0] if pause and pause[0]>time.time() else None,'status':status[0] if status else 'not started','updated':status[1] if status else None})
     return out
 
+def verify_snapshot(path):
+    path=Path(path).absolute()
+    checked_path(path)
+    if not path.is_file() or any(os.path.lexists(str(path)+suffix) for suffix in ('-journal','-wal','-shm')):
+        raise ValueError('Snapshot must be standalone')
+    with contextlib.closing(sqlite3.connect(path.as_uri()+'?mode=ro&immutable=1',uri=True)) as c:
+        if c.execute('PRAGMA integrity_check').fetchall()!=[('ok',)]:raise ValueError('Snapshot integrity failure')
+        required={'archive','archive_fts','import_progress','source_pause','import_pages','import_seen','import_status'}
+        tables={r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not required<=tables or 'users' in tables:raise ValueError('Unexpected historical snapshot schema')
+        count=c.execute('SELECT count(*) FROM archive').fetchone()[0]
+    with os.fdopen(os.open(path,os.O_RDONLY|os.O_NOFOLLOW),'rb') as f:
+        return {'records':count,'sha256':hashlib.file_digest(f,'sha256').hexdigest(),'bytes':path.stat().st_size}
+
+def backup_history(root):
+    import fcntl
+    root=Path(root)
+    if root.is_symlink() or not root.is_dir():raise ValueError('Invalid archive directory')
+    path=readable_path(root)
+    if path is None:raise ValueError('No historical database to back up')
+    lock=root/(NAME+'.lock')
+    checked_path(lock)
+    fd=os.open(lock,os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+    try:
+        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        # No active transaction or interrupted rollback may be ignored.
+        if any(os.path.lexists(str(path)+s) for s in ('-journal','-wal','-shm')):raise ValueError('Historical sidecars require inspection')
+        if path.stat().st_size>CAP:raise ValueError('Historical archive exceeds cap')
+        if shutil.disk_usage(root).free<RESERVE+2*CAP+path.stat().st_size:raise ValueError('Insufficient protected backup space')
+        folder=root/'historical_backups'
+        if not os.path.lexists(folder):folder.mkdir(mode=0o700)
+        st=folder.lstat()
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid!=os.geteuid() or stat.S_IMODE(st.st_mode)!=0o700:raise ValueError('Unexpected backup directory')
+        entries=list(folder.iterdir())
+        for entry in entries:
+            if not re.fullmatch(r'historical-\d{8}T\d{12}Z\.db',entry.name):raise ValueError('Unexpected backup entry')
+            checked_path(entry)
+        if len(entries)>=2:raise ValueError('Two historical snapshots retained; export and review before another')
+        stamp=dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
+        final=folder/('historical-'+stamp+'.db')
+        temp=folder/(final.name+'.partial')
+        os.close(os.open(temp,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600))
+        try:
+            with contextlib.closing(sqlite3.connect(path.absolute().as_uri()+'?mode=ro',uri=True)) as src,contextlib.closing(sqlite3.connect(temp)) as dst:
+                src.backup(dst,pages=128,sleep=0.1)
+            evidence=verify_snapshot(temp)
+            with temp.open('rb') as handle:os.fsync(handle.fileno())
+            os.link(temp,final)
+        finally:
+            temp.unlink()
+            dirfd=os.open(folder,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+            try:os.fsync(dirfd)
+            finally:os.close(dirfd)
+        if verify_snapshot(final)!=evidence:raise ValueError('Published snapshot verification mismatch')
+        return {'filename':final.name,**evidence}
+    finally:os.close(fd)
+
 def main():
     p=argparse.ArgumentParser(description='Approved bounded historical import; never invoked at startup')
-    p.add_argument('--source',choices=SOURCES,required=True);p.add_argument('--year',type=int,required=True)
+    p.add_argument('--source',choices=SOURCES);p.add_argument('--year',type=int)
+    p.add_argument('--backup',action='store_true',help='Create an independent verified historical snapshot, without network access')
     p.add_argument('--steps',type=int,default=1,choices=range(1,11));p.add_argument('--confirm-import',action='store_true')
     args=p.parse_args()
-    if not args.confirm_import or os.getenv('MACROSCOPE_HISTORICAL_IMPORT')!='1':
+    if not args.backup and (not args.confirm_import or os.getenv('MACROSCOPE_HISTORICAL_IMPORT')!='1'):
         p.error('Historical import disabled; explicit flag and environment opt-in required')
+    if args.backup and (args.source or args.year or args.confirm_import):p.error('Backup is separate from collection')
     if os.geteuid()!=10001 or os.getenv('MACROSCOPE_MODE')!='staging' or os.getenv('RAILWAY_VOLUME_MOUNT_PATH')!='/data' or not Path('/data').is_mount() or Path('/data').is_symlink():
         p.error('Run only as the application user on the authorised staging volume')
-    if not 2006<=args.year<=FINAL_YEAR():p.error('Choose a completed year from 2006 onward')
+    if not args.backup and (args.source is None or args.year is None or not 2006<=args.year<=FINAL_YEAR()):p.error('Choose a source and completed year from 2006 onward')
     os.umask(0o077)
     try:
+        if args.backup:
+            print(json.dumps(backup_history('/data')),flush=True)
+            return
         with store('/data') as c:
             for _ in range(args.steps):
                 result=next_step(c,'/data',args.source,args.year)
