@@ -7,7 +7,6 @@ import argparse
 import contextlib
 import datetime as dt
 import email.utils
-import fcntl
 import hashlib
 import html
 from html.parser import HTMLParser
@@ -189,6 +188,7 @@ def space(root):
 
 @contextlib.contextmanager
 def store(root):
+    import fcntl  # CLI writer is Linux-only; read-only search remains portable.
     root=Path(root)
     if root.is_symlink() or not root.is_dir():raise ValueError('Invalid archive directory')
     space(root)
