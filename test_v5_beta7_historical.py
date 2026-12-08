@@ -126,6 +126,36 @@ class HistoricalTest(unittest.TestCase):
             self.assertEqual(c.execute('SELECT name FROM users').fetchone()[0],'synthetic-member')
             self.assertEqual(c.execute('SELECT count(*) FROM archive').fetchone()[0],1)
             self.assertIsNone(c.execute("SELECT name FROM sqlite_master WHERE name='import_progress'").fetchone())
+    def test_corrupt_history_does_not_hide_original_archive(self):
+        main=self.root/'macroscope.db'
+        with contextlib.closing(sqlite3.connect(main)) as c,c:
+            c.execute('CREATE TABLE archive(url TEXT PRIMARY KEY,payload TEXT NOT NULL,published TEXT NOT NULL)')
+            idx.init(c)
+            item=h.record('fed',h.FED_ROOT+'monetary20081230b.htm','Original monetary policy','2008-12-30',['Interest rates'])
+            c.execute('INSERT INTO archive VALUES(?,?,?)',(item['url'],json.dumps(item),item['date']))
+        with patch.object(server,'DB',main):
+            self.assertEqual(server.archive_items()['total'],1)
+            self.assertFalse((self.root/h.NAME).exists())
+            path=self.root/h.NAME
+            path.write_bytes(b'invalid SQLite file');path.chmod(0o600)
+            result=server.archive_items()
+            self.assertEqual(result['total'],1)
+            self.assertTrue(result['coverage']['historicalUnavailable'])
+            self.assertEqual(path.read_bytes(),b'invalid SQLite file')
+    def test_network_response_limits_and_cooldown(self):
+        class Response:
+            headers={}
+            def __enter__(self):return self
+            def __exit__(self,*args):pass
+            def read(self,n):return b'x'*n
+        with patch.object(h.urllib.request,'build_opener') as build,patch.object(h,'MAX_RESPONSE',16):
+            build.return_value.open.return_value=Response()
+            with self.assertRaises(ValueError):h.fetch(h.FED_INDEX)
+        with patch.object(h.urllib.request,'build_opener') as build:
+            build.return_value.open.side_effect=urllib.error.HTTPError(h.ONS_API,429,'blocked',{'Retry-After':'123'},None)
+            with self.assertRaises(h.Paused) as exc:h.fetch(h.ONS_API)
+            self.assertEqual(exc.exception.seconds,123)
+        with self.assertRaises(ValueError):h.NoRedirect().redirect_request(None,None,302,'redirect',{},'https://example.test')
     def test_disabled_cli_does_not_touch_files(self):
         with patch.dict(os.environ,{'MACROSCOPE_HISTORICAL_IMPORT':'0'}),patch('sys.argv',['historical_archive.py','--source','fed','--year','2008','--confirm-import']),patch.object(h,'store') as store,patch.object(h,'fetch') as fetch:
             with self.assertRaises(SystemExit):h.main()
