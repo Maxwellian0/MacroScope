@@ -63,6 +63,7 @@ def tags(title):
     mapping={'Growth':('gdp','growth','output','productivity','gross domestic'),
              'Inflation':('inflation','consumer price','producer price','cpi','rpi'),
              'Labour':('employment','labour','labor','earnings','wages','jobs'),
+             'Interest rates':('interest rate','monetary policy','fomc','discount rate'),
              'Financial markets':('bank','financial','monetary','interest rate','fomc','credit','liquidity'),
              'Trade':('trade','exports','imports','tariff'),
              'Public debt':('debt','borrowing','public sector finance','fiscal'),
@@ -76,7 +77,7 @@ def record(source,url,title,day,topics):
     title=text_field(title)
     if not key or not title or not topics:raise ValueError('Invalid publication metadata')
     if dt.date.fromisoformat(day).isoformat()!=day:raise ValueError('Invalid publication date')
-    return dict(url=key,title=title,date=day,source='Federal Reserve' if source=='fed' else 'Office for National Statistics',
+    return dict(url=key,title=title,date=day,source='Federal Reserve' if source=='fed' else 'ONS',
                 region='United States' if source=='fed' else 'United Kingdom',topics=topics,
                 summary='',historical=True)
 
@@ -115,7 +116,9 @@ def parse_fed(raw,url,year):
         except ValueError:continue
         if not title:continue
         topic=tags(title)
-        if '/monetary' in key and 'Financial markets' not in topic:topic.append('Financial markets')
+        if '/monetary' in key:
+            for t in ('Interest rates','Financial markets'):
+                if t not in topic:topic.append(t)
         if not topic:continue
         out[key]=record('fed',key,title,day,topic)
     if not out or len(out)>2000:raise ValueError('Unexpected Federal Reserve archive shape')
