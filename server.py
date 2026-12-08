@@ -15,6 +15,7 @@ import site_pages as site
 import account_security as sec
 import account_recovery as recovery
 import privacy
+import archive_index
 import infrastructure as infra
 import security_review as hardening
 from contextlib import contextmanager
@@ -72,7 +73,7 @@ def init():
         if 'chart' not in [r[1] for r in c.execute('PRAGMA table_info(posts)')]:c.execute('ALTER TABLE posts ADD COLUMN chart TEXT')
 
     with transaction() as c:
-        mod.init(c);econ.init(c);recovery.init(c);privacy.init(c)
+        mod.init(c);econ.init(c);recovery.init(c);privacy.init(c);archive_index.init(c)
     seed=ROOT/'archive_seed.json'
     if seed.exists():archive_store(json.loads(seed.read_text(encoding='utf-8')))
 
@@ -208,10 +209,10 @@ def archive_store(items):
         for n in items:
             if n.get('url','').startswith('https://'):
                 c.execute('INSERT INTO archive VALUES(?,?,?) ON CONFLICT(url) DO UPDATE SET payload=excluded.payload,published=excluded.published',(n['url'],json.dumps(n,ensure_ascii=False),n.get('date','')))
-def archive_items():
-    with transaction() as c:
-        items=[json.loads(r[0]) for r in c.execute('SELECT payload FROM archive ORDER BY published DESC')]
-    return {'items':items}
+def archive_items(params=None):
+    with closing(conn()) as c:
+        c.execute('BEGIN')
+        return archive_index.page(c,params)
 
 # v0.4 data services; external calls are cached and fail explicitly.
 TRADE_CODES={'USA':842,'GBR':826,'CHN':156,'IND':699,'JPN':392,'CAN':124,'BRA':76,'AUS':36,'ZAF':710,'DEU':276,'FRA':251,'MEX':484,'IDN':360,'NGA':566,'SAU':682,'KOR':410,'ITA':381,'ESP':724,'NLD':528,'IRL':372,'VNM':704,'TWN':490}
@@ -419,7 +420,9 @@ class Handler(BaseHTTPRequestHandler):
                 ind=q.get('indicator',['growth'])[0];region=q.get('region',['United Kingdom'])[0]
                 if ind not in MAP_IND or region not in WB_CODES:return self.sendjson({'error':'Unsupported selection'},400)
                 return self.sendjson(watch(region,ind))
-            if u.path=='/api/archive':return self.sendjson(archive_items())
+            if u.path=='/api/archive':
+                try:return self.sendjson(archive_items(q))
+                except (ValueError,TypeError):return self.sendjson({'error':'Invalid archive search or filters'},400)
             if u.path=='/api/production':
                 region=q.get('region',['United Kingdom'])[0]
                 if region not in WB_CODES:return self.sendjson({'error':'Unsupported economy'},400)
