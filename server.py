@@ -219,7 +219,11 @@ def archive_items(params=None):
                 c.execute('ATTACH DATABASE ? AS history',(history.absolute().as_uri()+'?mode=ro',))
             c.execute('PRAGMA query_only=ON')
             c.execute('BEGIN')
-            return archive_index.page(c,params,history=history is not None)
+            result=archive_index.page(c,params,history=history is not None)
+            result['coverage']['publishers']=historical_archive.publisher_progress(c) if history is not None else [
+                {'publisher':name,'stored':0,'completedYears':0,'periods':[],'status':'not started','cooldownUntil':None}
+                for name in ('Federal Reserve','ONS')]
+            return result
     try:
         history=historical_archive.readable_path(Path(DB).parent)
     except (OSError,ValueError):
@@ -232,7 +236,9 @@ def archive_items(params=None):
         except sqlite3.Error:
             unavailable=True
     result=read()
-    if unavailable:result['coverage']['historicalUnavailable']=True
+    if unavailable:
+        result['coverage']['historicalUnavailable']=True
+        result['coverage']['publishers']=[]
     return result
 
 # v0.4 data services; external calls are cached and fail explicitly.
