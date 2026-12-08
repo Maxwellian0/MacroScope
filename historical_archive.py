@@ -183,10 +183,12 @@ def readable_path(root):
     p=Path(root)/NAME
     if not os.path.lexists(p):return None
     checked_path(p)
+    for suffix in ('-journal','-wal','-shm'):
+        checked_path(p.with_name(p.name+suffix))
     return p
 
 def space(root):
-    if shutil.disk_usage(root).free < RESERVE+CAP:
+    if shutil.disk_usage(root).free < RESERVE+2*CAP:
         raise ValueError('Historical collection paused: protected free-space reserve')
 
 @contextlib.contextmanager
@@ -204,7 +206,9 @@ def store(root):
         fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
         if not p.exists():
             os.close(os.open(p,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600))
-        checked_path(p);checked_path(root/(NAME+'-journal'))
+        checked_path(p)
+        for suffix in ('-journal','-wal','-shm'):checked_path(root/(NAME+suffix))
+        if any(os.path.lexists(root/(NAME+s)) for s in ('-wal','-shm')):raise ValueError('Unexpected historical WAL; inspect before import')
         with contextlib.closing(sqlite3.connect(p,timeout=5)) as c:
             c.execute('PRAGMA journal_mode=DELETE')
             c.execute('PRAGMA synchronous=FULL')
@@ -216,16 +220,47 @@ def store(root):
                 archive_index.init(c)
                 c.execute('CREATE TABLE IF NOT EXISTS import_progress(source TEXT,year INTEGER,month INTEGER NOT NULL,offset INTEGER NOT NULL,expected_total INTEGER,complete INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(source,year))')
                 c.execute('CREATE TABLE IF NOT EXISTS source_pause(source TEXT PRIMARY KEY,until REAL NOT NULL)')
+                c.execute('CREATE TABLE IF NOT EXISTS import_pages(year INTEGER,month INTEGER,offset INTEGER,fingerprint TEXT NOT NULL,n INTEGER NOT NULL,PRIMARY KEY(year,month,offset))')
+                c.execute('CREATE TABLE IF NOT EXISTS import_seen(year INTEGER,month INTEGER,key TEXT,PRIMARY KEY(year,month,key))')
+                c.execute('CREATE TABLE IF NOT EXISTS import_status(source TEXT PRIMARY KEY,status TEXT NOT NULL,updated REAL NOT NULL)')
             yield c
     finally:os.close(fd)
 
+def page_identity(raw):
+    rows=json.loads(raw)['releases']
+    keys=[]
+    for row in rows:
+        uri=row.get('uri')
+        if not isinstance(uri,str) or not ONS_RELEASE.fullmatch(uri):raise ValueError('Invalid ONS page identity')
+        key=canonical_url(ONS_ROOT+uri)
+        if not key:raise ValueError('Invalid ONS page identity')
+        keys.append(key)
+    if len(keys)!=len(set(keys)):raise ValueError('Duplicate identities in ONS page')
+    fingerprint=hashlib.sha256(json.dumps(rows,sort_keys=True,ensure_ascii=False,separators=(',',':')).encode()).hexdigest()
+    return keys,fingerprint
+
 def next_step(c,root,source,year,request=fetch,sleep=time.sleep,clock=time.time):
+    try:
+        result=_next_step(c,root,source,year,request,sleep,clock)
+    except Paused:
+        with c:c.execute('INSERT INTO import_status VALUES(?,?,?) ON CONFLICT(source) DO UPDATE SET status=excluded.status,updated=excluded.updated',(source,'cooldown',clock()))
+        raise
+    except (ValueError,OSError,sqlite3.Error):
+        try:
+            space(root)
+            with c:c.execute('INSERT INTO import_status VALUES(?,?,?) ON CONFLICT(source) DO UPDATE SET status=excluded.status,updated=excluded.updated',(source,'review required',clock()))
+        except (ValueError,OSError,sqlite3.Error):pass
+        raise
+    return result
+
+def _next_step(c,root,source,year,request=fetch,sleep=time.sleep,clock=time.time):
     if source not in SOURCES or not 2006<=year<=FINAL_YEAR():raise ValueError('Choose a completed year from 2006 onward')
     space(root)
     paused=c.execute('SELECT until FROM source_pause WHERE source=?',(source,)).fetchone()
     if paused and paused[0]>clock():raise Paused(int(paused[0]-clock())+1)
     row=c.execute('SELECT month,offset,expected_total,complete FROM import_progress WHERE source=? AND year=?',(source,year)).fetchone() or (1,0,None,0)
     month,offset,expected,complete=row
+    audit=None
     if complete:return {'complete':True,'inserted':0,'month':month,'offset':offset}
     try:
         if source=='fed':
@@ -234,8 +269,23 @@ def next_step(c,root,source,year,request=fetch,sleep=time.sleep,clock=time.time)
         else:
             import calendar
             params={'release-type':'type-published','sort':'release_date_asc','limit':PAGE_SIZE,'offset':offset,'highlight':'false','fromDate':f'{year:04d}-{month:02d}-01','toDate':f'{year:04d}-{month:02d}-{calendar.monthrange(year,month)[1]:02d}'}
-            items,n,total=parse_ons(request(ONS_API+'?'+urllib.parse.urlencode(params)),year,month,offset)
+            # Revalidate earlier pages before advancing; bound work per month.
+            if offset>=2000:raise ValueError('ONS month exceeds bounded review window')
+            previous=c.execute('SELECT offset,fingerprint,n FROM import_pages WHERE year=? AND month=? ORDER BY offset',(year,month)).fetchall()
+            if sum(p[2] for p in previous)!=offset:raise ValueError('Checkpoint missing page evidence')
+            for prior,fingerprint,count in previous:
+                params['offset']=prior
+                raw=request(ONS_API+'?'+urllib.parse.urlencode(params));sleep(3)
+                _,n,total=parse_ons(raw,year,month,prior)
+                if n!=count or total!=expected or page_identity(raw)[1]!=fingerprint:raise ValueError('ONS prior page changed; review checkpoint')
+            params['offset']=offset
+            raw=request(ONS_API+'?'+urllib.parse.urlencode(params))
+            items,n,total=parse_ons(raw,year,month,offset)
+            keys,fingerprint=page_identity(raw)
             if expected is not None and total!=expected:raise ValueError('ONS result count changed; review checkpoint before resuming')
+            if total>2000:raise ValueError('ONS month exceeds bounded review window')
+            if any(c.execute('SELECT 1 FROM import_seen WHERE year=? AND month=? AND key=?',(year,month,key)).fetchone() for key in keys):raise ValueError('ONS page overlap; review checkpoint')
+            audit=(year,month,offset,fingerprint,n,keys)
             offset+=n;expected=total
             if offset>=total:
                 if month==12:complete=1
@@ -249,10 +299,27 @@ def next_step(c,root,source,year,request=fetch,sleep=time.sleep,clock=time.time)
         before=c.execute('SELECT count(*) FROM archive').fetchone()[0]
         for item in items:
             c.execute('INSERT INTO archive VALUES(?,?,?) ON CONFLICT(url) DO NOTHING',(item['url'],json.dumps(item,ensure_ascii=False),item['date']))
+        if audit:
+            y,m,o,f,n,keys=audit
+            c.execute('INSERT INTO import_pages VALUES(?,?,?,?,?)',(y,m,o,f,n))
+            c.executemany('INSERT INTO import_seen VALUES(?,?,?)',((y,m,k) for k in keys))
         after=c.execute('SELECT count(*) FROM archive').fetchone()[0]
         if after>ROW_CAP:raise ValueError('Historical record limit reached; checkpoint unchanged')
         c.execute('INSERT INTO import_progress VALUES(?,?,?,?,?,?) ON CONFLICT(source,year) DO UPDATE SET month=excluded.month,offset=excluded.offset,expected_total=excluded.expected_total,complete=excluded.complete',(source,year,month,offset,expected,complete))
+        c.execute('INSERT INTO import_status VALUES(?,?,?) ON CONFLICT(source) DO UPDATE SET status=excluded.status,updated=excluded.updated',(source,'period complete' if complete else 'checkpoint saved',clock()))
     return {'complete':bool(complete),'inserted':after-before,'month':month,'offset':offset,'totalStored':after}
+
+def publisher_progress(c,schema='history'):
+    if schema not in ('history','main'):raise ValueError('Invalid schema')
+    out=[]
+    tables={r[0] for r in c.execute("SELECT name FROM "+schema+".sqlite_master WHERE type='table'")}
+    for key,label in (('fed','Federal Reserve'),('ons','ONS')):
+        count=c.execute("SELECT count(*) FROM "+schema+".archive WHERE json_extract(payload,'$.source')=?",(label,)).fetchone()[0]
+        periods=c.execute('SELECT year,month,offset,complete FROM '+schema+'.import_progress WHERE source=? ORDER BY year DESC LIMIT 30',(key,)).fetchall()
+        pause=c.execute('SELECT until FROM '+schema+'.source_pause WHERE source=?',(key,)).fetchone()
+        status=c.execute('SELECT status,updated FROM '+schema+'.import_status WHERE source=?',(key,)).fetchone() if 'import_status' in tables else None
+        out.append({'publisher':label,'stored':count,'completedYears':sum(bool(p[3]) for p in periods),'periods':[{'year':p[0],'month':p[1],'offset':p[2],'complete':bool(p[3])} for p in periods],'cooldownUntil':pause[0] if pause and pause[0]>time.time() else None,'status':status[0] if status else 'not started','updated':status[1] if status else None})
+    return out
 
 def main():
     p=argparse.ArgumentParser(description='Approved bounded historical import; never invoked at startup')
