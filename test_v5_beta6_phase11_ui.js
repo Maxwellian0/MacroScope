@@ -148,5 +148,25 @@ const input=(name)=>{const tag=ctx.body.match(new RegExp('<input[^>]*\\bname="'+
   archiveCtx.query='trade';const fourth=runArchive('loadArchive()');pending[4].reject(Error('Fixture offline'));await fourth;assert.equal(archiveCtx.searchArchiveError,true);assert.equal(archiveCtx.searchArchiveLoading,false);
   assert.match(source,/function applyArchiveFilters\(\)/);assert.match(source,/function openArchiveMatches\(\)/);
   console.log('Beta.7 archive API parameter, pagination and stale-response regression passed.');
+  const forumCtx=vm.createContext({state:{prefs:{regions:['China'],topics:['Trade']},posts:[{title:'Fixture UK discussion',region:'United Kingdom',topic:'Inflation'},{title:'Fixture China discussion',region:'China',topic:'Trade'}]},page:'forum',forumFeed:false,myFeed:true,region:'All regions',topic:'All topics',query:'',regions:['United Kingdom','China'],topics:['Inflation','Trade'],online:false,esc:ctx.esc,head:()=>'',options:()=>'',post:p=>'<p>'+p.title+'</p>',render(){},$:()=>({value:''})});
+  for(const name of ['match','resetForumFilters','forumFilters','forum','publisherProgress']){
+    const start=source.indexOf('function '+name+'(');
+    assert.ok(start>=0);
+    vm.runInContext(source.slice(start,source.indexOf('\n',start)),forumCtx);
+  }
+  const runForum=code=>vm.runInContext(code,forumCtx);
+  assert.match(runForum('forum()'),/Showing 2 of 2 available discussions/);
+  assert.match(runForum('forum()'),/Fixture UK discussion/);
+  runForum('forumFeed=true');
+  assert.match(runForum('forum()'),/Showing 1 of 2 available discussions/);
+  assert.doesNotMatch(runForum('forum()'),/Fixture UK discussion/);
+  runForum('resetForumFilters()');
+  assert.match(runForum('forum()'),/Fixture UK discussion/);
+  assert.equal(forumCtx.myFeed,true);
+  assert.match(runForum("publisherProgress({publishers:[{publisher:'ONS',stored:100,completedYears:0,status:'checkpoint saved',periods:[{year:2008,month:1,offset:100}]}]})"),/100 stored publications/);
+  assert.match(runForum("publisherProgress({publishers:[{publisher:'<script>fixture</script>',status:'review required'}]})"),/&lt;script&gt;fixture&lt;\/script&gt;/);
+  assert.equal(runForum("publisherProgress({historicalUnavailable:true})"),'');
+  console.log('Phase 2.1 forum opt-in and publisher progress regression passed.');
+
   console.log('Phase 1.1 account form and autofill semantics regression passed (mocked DOM and server; not a real password manager test).');
 })().catch(err=>{console.error(err);process.exitCode=1});
