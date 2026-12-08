@@ -1,0 +1,15 @@
+# Phase 2.1 pre-import hardening review
+
+Based on accepted Phase 2 commit 1c0a2b529418c7832af4aa51822c457d874fbdbb. No collection is started by application startup; the opt-in flag and explicit CLI confirmation remain required.
+
+## Capacity and snapshots
+Collection now requires at least 328 MiB free before initialization and every batch (200 MiB protected reserve plus 64 MiB database growth and 64 MiB journal allowance). This is intentionally conservative even after some database growth. Physical volume sharing means it is not a hard reservation against other writers. The independent historical backup command is available only on the mounted staging volume, as UID 10001. After explicit operator approval, python /app/historical_archive.py --backup creates a verified snapshot in /data/historical_backups. No publisher requests. It requires an additional current DB-sized allowance, validates ownership, acquires the writer lock, refuses sidecars and verifies a standalone snapshot in immutable mode, including checkpoint tables, then prints SHA-256 and size. Maximum two retained snapshots, no automatic deletion. Export, compare hash, encrypt and test archive before separately approving retention changes. A restore requires separate approval, stopped writer, an additional fresh backup and explicit verification; no automatic restore. The account DB and its backup directory remain separate.
+
+## Checkpoints
+ONS prior pages in the current month are fingerprinted (ordered canonical JSON) and re-fetched before advancing, with pacing. Changed metadata/order, duplicate page identities, page overlap, missing evidence and count changes stop rather than silently advancing. Imported data, page evidence and checkpoint are committed together. Limit 2,000 source rows/month; larger windows need review. This does not guarantee completeness if data changes between requests or after a completed month. No automatic re-fetch of completed periods. Previous incomplete Phase 2 checkpoints without audit evidence are rejected, requiring a separate review. No live historical imports have been authorised.
+
+## Progress and forum
+Archive API adds bounded per-publisher stored count, completed years, latest checkpoints and last attempt state/cooldown. Stored counts are raw historical database counts, unlike the unique combined archive count; no error text, credentials or filesystem paths are exposed. Forum uses independent opt-in personalisation, explicit reset and visible discussion counts. Moderation remains server enforced.
+
+## Verification
+CI runs synthetic parser, storage, isolation, backup and UI tests; 10,000 historical records plus 100 duplicate recent records benchmark reports query latency, database size, ingest time and process peak RSS. RSS is process-wide, not incremental query memory. The benchmark is a disposable single-process CI workload, not a Railway concurrency or capacity guarantee. Final CI container scan and live publisher verification remain separate gates. Pilot still requires fresh storage measurement, explicit approval and source compatibility checks. No Railway change in this branch development.
