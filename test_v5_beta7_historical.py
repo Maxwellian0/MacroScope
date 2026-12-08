@@ -66,11 +66,13 @@ class HistoricalTest(unittest.TestCase):
             self.assertEqual((first['offset'],first['inserted']),(100,100))
         with h.store(self.root) as c:
             def second(url):
-                self.assertEqual(urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)['offset'],['100'])
-                return ons_page([ons_row(0)],101)
+                offset=urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)['offset']
+                if offset==['0']:return ons_page([ons_row(i) for i in range(100)],101)
+                self.assertEqual(offset,['100'])
+                return ons_page([ons_row(100)],101)
             result=self.step(c,'ons',second)
-            self.assertEqual((result['month'],result['offset'],result['inserted']),(2,0,0))
-            self.assertEqual(c.execute('SELECT count(*) FROM archive').fetchone()[0],100)
+            self.assertEqual((result['month'],result['offset'],result['inserted']),(2,0,1))
+            self.assertEqual(c.execute('SELECT count(*) FROM archive').fetchone()[0],101)
     def test_ons_changed_count_does_not_advance(self):
         with h.store(self.root) as c:
             self.step(c,'ons',lambda _:ons_page([ons_row(i) for i in range(100)],101))
