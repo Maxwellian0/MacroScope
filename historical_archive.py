@@ -1,0 +1,275 @@
+"""Opt-in official historical metadata collection. Never called by the web server.
+
+The pilot has a separate SQLite file, bounded to 64 MiB / 10,000 rows.
+All network destinations are fixed official HTTPS endpoints. No article bodies.
+"""
+import argparse
+import contextlib
+import datetime as dt
+import email.utils
+import fcntl
+import hashlib
+import html
+from html.parser import HTMLParser
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import ssl
+import stat
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+import archive_index
+
+NAME='historical_archive.db'
+CAP=64*1024*1024
+RESERVE=200*1024*1024
+ROW_CAP=10000
+MAX_RESPONSE=8*1024*1024
+PAGE_SIZE=100
+FED_ROOT='https://www.federalreserve.gov/newsevents/pressreleases/'
+FED_INDEX='https://www.federalreserve.gov/newsevents/pressreleases.htm'
+ONS_API='https://api.beta.ons.gov.uk/v1/search/releases'
+ONS_ROOT='https://www.ons.gov.uk'
+SOURCES=('fed','ons')
+FED_RELEASE=re.compile(r'/newsevents/pressreleases/[a-z]+(\d{8})[a-z0-9]*\.htm')
+ONS_RELEASE=re.compile(r'/releases/[a-zA-Z0-9_/-]+')
+FINAL_YEAR=lambda:dt.date.today().year-1
+
+def canonical_url(value):
+    if not isinstance(value,str) or len(value)>1000 or any(ord(ch)<33 for ch in value):return None
+    try:
+        u=urllib.parse.urlsplit(value)
+        if u.scheme not in ('http','https') or u.username or u.password or u.port is not None:return None
+        host=u.hostname or ''
+    except ValueError:return None
+    path=u.path.rstrip('/')
+    if host in ('federalreserve.gov','www.federalreserve.gov') and FED_RELEASE.fullmatch(path.lower()):
+        return 'https://www.federalreserve.gov'+path.lower()
+    if host in ('ons.gov.uk','www.ons.gov.uk') and ONS_RELEASE.fullmatch(path):
+        return ONS_ROOT+path.lower()
+    return None
+
+def text_field(value,limit=500):
+    if not isinstance(value,str):return ''
+    return ' '.join(html.unescape(value).split())[:limit]
+
+def tags(title):
+    low=title.lower()
+    mapping={'Growth':('gdp','growth','output','productivity','gross domestic'),
+             'Inflation':('inflation','consumer price','producer price','cpi','rpi'),
+             'Labour':('employment','labour','labor','earnings','wages','jobs'),
+             'Financial markets':('bank','financial','monetary','interest rate','fomc','credit','liquidity'),
+             'Trade':('trade','exports','imports','tariff'),
+             'Public debt':('debt','borrowing','public sector finance','fiscal'),
+             'Real estate':('housing','house price','mortgage'),
+             'Energy':('energy','oil','fuel'),
+             'Technology & AI':('technology','artificial intelligence')}
+    return [k for k,terms in mapping.items() if any(t in low for t in terms)]
+
+def record(source,url,title,day,topics):
+    key=canonical_url(url)
+    title=text_field(title)
+    if not key or not title or not topics:raise ValueError('Invalid publication metadata')
+    if dt.date.fromisoformat(day).isoformat()!=day:raise ValueError('Invalid publication date')
+    return dict(url=key,title=title,date=day,source='Federal Reserve' if source=='fed' else 'Office for National Statistics',
+                region='United States' if source=='fed' else 'United Kingdom',topics=topics,
+                summary='',historical=True)
+
+class Links(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True);self.links=[];self.href=None;self.parts=[]
+    def handle_starttag(self,tag,attrs):
+        if tag=='a':
+            self.href=dict(attrs).get('href');self.parts=[]
+    def handle_data(self,data):
+        if self.href is not None:self.parts.append(data)
+    def handle_endtag(self,tag):
+        if tag=='a' and self.href is not None:
+            self.links.append((self.href,text_field(' '.join(self.parts))))
+            self.href=None;self.parts=[]
+
+def anchors(raw):
+    p=Links();p.feed(raw.decode('utf-8','replace'));p.close();return p.links
+
+def fed_year_url(raw,year):
+    allowed={FED_ROOT+str(year)+'all.htm',FED_ROOT+str(year)+'-press.htm'}
+    found={urllib.parse.urljoin(FED_INDEX,url) for url,title in anchors(raw) if title==str(year)}
+    found=found & allowed
+    if len(found)!=1:raise ValueError('Federal Reserve year index unavailable or ambiguous')
+    return found.pop()
+
+def parse_fed(raw,url,year):
+    out={}
+    for href,title in anchors(raw):
+        key=canonical_url(urllib.parse.urljoin(url,href))
+        if not key or not key.startswith(FED_ROOT):continue
+        m=FED_RELEASE.fullmatch(urllib.parse.urlsplit(key).path)
+        stamp=m.group(1)
+        if stamp[:4]!=str(year):continue
+        try: day=dt.date(int(stamp[:4]),int(stamp[4:6]),int(stamp[6:8])).isoformat()
+        except ValueError:continue
+        if not title:continue
+        topic=tags(title)
+        if '/monetary' in key and 'Financial markets' not in topic:topic.append('Financial markets')
+        if not topic:continue
+        out[key]=record('fed',key,title,day,topic)
+    if not out or len(out)>2000:raise ValueError('Unexpected Federal Reserve archive shape')
+    return list(out.values())
+
+def parse_ons(raw,year,month,offset):
+    d=json.loads(raw)
+    rows=d.get('releases')
+    if not isinstance(rows,list) or len(rows)>PAGE_SIZE:raise ValueError('Unexpected ONS response')
+    total=d.get('breakdown',{}).get('total')
+    if type(total) is not int or not 0<=total<=100000 or offset+len(rows)>total or (offset<total and not rows):
+        raise ValueError('Invalid ONS pagination')
+    out=[]
+    for row in rows:
+        desc=row.get('description',{})
+        if desc.get('published') is not True or desc.get('cancelled') or desc.get('postponed'):continue
+        day=desc.get('release_date','')[:10];title=text_field(desc.get('title'))
+        if not day.startswith(f'{year:04d}-{month:02d}-') or not title:raise ValueError('ONS release outside requested period')
+        topic=tags(title)
+        if not topic:continue
+        uri=row.get('uri')
+        if not isinstance(uri,str) or not ONS_RELEASE.fullmatch(uri):raise ValueError('Invalid ONS release path')
+        out.append(record('ons',ONS_ROOT+uri,title,day,topic))
+    return out,len(rows),total
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self,*args,**kwargs):
+        raise ValueError('Publisher redirect refused')
+
+class Paused(Exception):
+    def __init__(self,seconds):self.seconds=seconds
+
+def fetch(url):
+    u=urllib.parse.urlsplit(url)
+    allowed=(url==FED_INDEX or (u.scheme=='https' and u.netloc=='www.federalreserve.gov' and not u.query and re.fullmatch(r'/newsevents/pressreleases/\d{4}(?:all|-press)\.htm',u.path)) or (u.scheme=='https' and u.netloc=='api.beta.ons.gov.uk' and u.path=='/v1/search/releases'))
+    if not allowed or u.fragment:raise ValueError('Unapproved source endpoint')
+    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect(),urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+    req=urllib.request.Request(url,headers={'User-Agent':'MacroScope/0.5 (+https://github.com/Maxwellian0/MacroScope)','Accept-Encoding':'identity'})
+    try:
+        with opener.open(req,timeout=20) as response:
+            if response.headers.get('Content-Encoding','identity').lower()!='identity':raise ValueError('Unexpected source encoding')
+            result=response.read(MAX_RESPONSE+1)
+            if len(result)>MAX_RESPONSE:raise ValueError('Source response too large')
+            return result
+    except urllib.error.HTTPError as e:
+        if e.code in (429,503):
+            value=e.headers.get('Retry-After','')
+            try: delay=int(value)
+            except ValueError:
+                try:delay=int(email.utils.parsedate_to_datetime(value).timestamp()-time.time())+1
+                except (ValueError,TypeError,OverflowError):delay=300
+            raise Paused(max(60,delay)) from None
+        raise ValueError('Publisher HTTP error '+str(e.code)) from None
+
+def checked_path(path):
+    if os.path.lexists(path):
+        s=path.lstat()
+        if not stat.S_ISREG(s.st_mode) or s.st_nlink!=1 or s.st_uid!=os.geteuid() or stat.S_IMODE(s.st_mode)!=0o600:
+            raise ValueError('Unexpected historical archive file metadata')
+
+def readable_path(root):
+    p=Path(root)/NAME
+    if not os.path.lexists(p):return None
+    checked_path(p)
+    return p
+
+def space(root):
+    if shutil.disk_usage(root).free < RESERVE+CAP:
+        raise ValueError('Historical collection paused: protected free-space reserve')
+
+@contextlib.contextmanager
+def store(root):
+    root=Path(root)
+    if root.is_symlink() or not root.is_dir():raise ValueError('Invalid archive directory')
+    space(root)
+    p=root/NAME
+    checked_path(p)
+    lock=root/(NAME+'.lock')
+    checked_path(lock)
+    fd=os.open(lock,os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+    try:
+        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        if not p.exists():
+            os.close(os.open(p,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600))
+        checked_path(p);checked_path(root/(NAME+'-journal'))
+        with contextlib.closing(sqlite3.connect(p,timeout=5)) as c:
+            c.execute('PRAGMA journal_mode=DELETE')
+            c.execute('PRAGMA synchronous=FULL')
+            page_size=c.execute('PRAGMA page_size').fetchone()[0]
+            if c.execute('PRAGMA page_count').fetchone()[0]*page_size>CAP:raise ValueError('Archive already exceeds cap')
+            c.execute('PRAGMA max_page_count='+str(CAP//page_size))
+            with c:
+                c.execute('CREATE TABLE IF NOT EXISTS archive(url TEXT PRIMARY KEY,payload TEXT NOT NULL,published TEXT NOT NULL)')
+                archive_index.init(c)
+                c.execute('CREATE TABLE IF NOT EXISTS import_progress(source TEXT,year INTEGER,month INTEGER NOT NULL,offset INTEGER NOT NULL,expected_total INTEGER,complete INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(source,year))')
+                c.execute('CREATE TABLE IF NOT EXISTS source_pause(source TEXT PRIMARY KEY,until REAL NOT NULL)')
+            yield c
+    finally:os.close(fd)
+
+def next_step(c,root,source,year,request=fetch,sleep=time.sleep,clock=time.time):
+    if source not in SOURCES or not 2006<=year<=FINAL_YEAR():raise ValueError('Choose a completed year from 2006 onward')
+    space(root)
+    paused=c.execute('SELECT until FROM source_pause WHERE source=?',(source,)).fetchone()
+    if paused and paused[0]>clock():raise Paused(int(paused[0]-clock())+1)
+    row=c.execute('SELECT month,offset,expected_total,complete FROM import_progress WHERE source=? AND year=?',(source,year)).fetchone() or (1,0,None,0)
+    month,offset,expected,complete=row
+    if complete:return {'complete':True,'inserted':0,'month':month,'offset':offset}
+    try:
+        if source=='fed':
+            url=fed_year_url(request(FED_INDEX),year);sleep(3)
+            items=parse_fed(request(url),url,year);month,offset,expected,complete=12,0,None,1
+        else:
+            import calendar
+            params={'release-type':'type-published','sort':'release_date_asc','limit':PAGE_SIZE,'offset':offset,'highlight':'false','fromDate':f'{year:04d}-{month:02d}-01','toDate':f'{year:04d}-{month:02d}-{calendar.monthrange(year,month)[1]:02d}'}
+            items,n,total=parse_ons(request(ONS_API+'?'+urllib.parse.urlencode(params)),year,month,offset)
+            if expected is not None and total!=expected:raise ValueError('ONS result count changed; review checkpoint before resuming')
+            offset+=n;expected=total
+            if offset>=total:
+                if month==12:complete=1
+                else:month+=1;offset=0;expected=None
+    except Paused as e:
+        with c:c.execute('INSERT INTO source_pause VALUES(?,?) ON CONFLICT(source) DO UPDATE SET until=excluded.until',(source,clock()+e.seconds))
+        raise
+    space(root)
+    with c:
+        c.execute('BEGIN IMMEDIATE')
+        before=c.execute('SELECT count(*) FROM archive').fetchone()[0]
+        for item in items:
+            c.execute('INSERT INTO archive VALUES(?,?,?) ON CONFLICT(url) DO NOTHING',(item['url'],json.dumps(item,ensure_ascii=False),item['date']))
+        after=c.execute('SELECT count(*) FROM archive').fetchone()[0]
+        if after>ROW_CAP:raise ValueError('Historical record limit reached; checkpoint unchanged')
+        c.execute('INSERT INTO import_progress VALUES(?,?,?,?,?,?) ON CONFLICT(source,year) DO UPDATE SET month=excluded.month,offset=excluded.offset,expected_total=excluded.expected_total,complete=excluded.complete',(source,year,month,offset,expected,complete))
+    return {'complete':bool(complete),'inserted':after-before,'month':month,'offset':offset,'totalStored':after}
+
+def main():
+    p=argparse.ArgumentParser(description='Approved bounded historical import; never invoked at startup')
+    p.add_argument('--source',choices=SOURCES,required=True);p.add_argument('--year',type=int,required=True)
+    p.add_argument('--steps',type=int,default=1,choices=range(1,11));p.add_argument('--confirm-import',action='store_true')
+    args=p.parse_args()
+    if not args.confirm_import or os.getenv('MACROSCOPE_HISTORICAL_IMPORT')!='1':
+        p.error('Historical import disabled; explicit flag and environment opt-in required')
+    if os.geteuid()!=10001 or os.getenv('MACROSCOPE_MODE')!='staging' or os.getenv('RAILWAY_VOLUME_MOUNT_PATH')!='/data' or not Path('/data').is_mount() or Path('/data').is_symlink():
+        p.error('Run only as the application user on the authorised staging volume')
+    if not 2006<=args.year<=FINAL_YEAR():p.error('Choose a completed year from 2006 onward')
+    os.umask(0o077)
+    try:
+        with store('/data') as c:
+            for _ in range(args.steps):
+                result=next_step(c,'/data',args.source,args.year)
+                print(json.dumps(result),flush=True)
+                if result['complete']:break
+                time.sleep(3)
+    except Paused as e:p.exit(2,'Publisher cooldown; retry no earlier than '+str(e.seconds)+' seconds.\n')
+    except (ValueError,OSError,sqlite3.Error):p.exit(2,'Historical import stopped safely; inspect storage, publisher response and checkpoint before retrying.\n')
+
+if __name__=='__main__':main()
