@@ -29,7 +29,7 @@ def init(c):
     if new:
         c.execute(f'INSERT INTO archive_fts(rowid,search_text) SELECT rowid,{searchable("")} FROM archive')
 
-def page(c,params=None):
+def page(c,params=None,history=False):
     params=params or {}
     def value(key,default='',max_len=200):
         v=params.get(key,[default])
@@ -63,11 +63,24 @@ def page(c,params=None):
     if end:where.append('substr(published,1,10)<=?');args.append(end)
     condition=' WHERE '+' AND '.join(where) if where else ''
     direction='DESC' if sort=='newest' else 'ASC'
-    total=c.execute('SELECT count(*) FROM archive'+condition,args).fetchone()[0]
-    rows=c.execute('SELECT payload FROM archive'+condition+' ORDER BY published '+direction+',url '+direction+' LIMIT ? OFFSET ?',args+[limit,offset]).fetchall()
-    coverage=c.execute("SELECT count(*),min(nullif(substr(published,1,10),'')),max(nullif(substr(published,1,10),'')) FROM archive").fetchone()
-    sources=[r[0] for r in c.execute("SELECT DISTINCT "+SOURCE+" FROM archive WHERE "+SOURCE+" IS NOT NULL ORDER BY "+SOURCE+" LIMIT 500")]
+    # Main archive wins if a historical URL is already present. No writes to either DB.
+    if history:
+        historical_condition=condition.replace('FROM archive_fts','FROM history.archive_fts')
+        historical_condition+=(' AND ' if historical_condition else ' WHERE ')+'archive.url NOT IN (SELECT key FROM main_keys WHERE key IS NOT NULL)'
+        prefix='WITH main_keys AS MATERIALIZED (SELECT DISTINCT history_key(url) AS key FROM main.archive),'
+        matching=prefix+' matches AS (SELECT url,payload,published FROM main.archive AS archive'+condition+' UNION ALL SELECT url,payload,published FROM history.archive AS archive'+historical_condition+') '
+        all_rows=prefix+' combined AS (SELECT url,payload,published,0 historical FROM main.archive UNION ALL SELECT url,payload,published,1 historical FROM history.archive WHERE url NOT IN (SELECT key FROM main_keys WHERE key IS NOT NULL)) '
+        bindings=args+args
+        total=c.execute(matching+'SELECT count(*) FROM matches',bindings).fetchone()[0]
+        rows=c.execute(matching+'SELECT payload FROM matches ORDER BY published '+direction+',url '+direction+' LIMIT ? OFFSET ?',bindings+[limit,offset]).fetchall()
+        coverage=c.execute(all_rows+"SELECT count(*),min(nullif(substr(published,1,10),'')),max(nullif(substr(published,1,10),'')),coalesce(sum(historical),0) FROM combined").fetchone()
+        sources=[r[0] for r in c.execute(all_rows+"SELECT DISTINCT "+SOURCE+" FROM combined WHERE "+SOURCE+" IS NOT NULL ORDER BY "+SOURCE+" LIMIT 500")]
+    else:
+        total=c.execute('SELECT count(*) FROM archive'+condition,args).fetchone()[0]
+        rows=c.execute('SELECT payload FROM archive'+condition+' ORDER BY published '+direction+',url '+direction+' LIMIT ? OFFSET ?',args+[limit,offset]).fetchall()
+        coverage=c.execute("SELECT count(*),min(nullif(substr(published,1,10),'')),max(nullif(substr(published,1,10),'')),0 FROM archive").fetchone()
+        sources=[r[0] for r in c.execute("SELECT DISTINCT "+SOURCE+" FROM archive WHERE "+SOURCE+" IS NOT NULL ORDER BY "+SOURCE+" LIMIT 500")]
     next_offset=offset+len(rows)
     return {'items':[json.loads(r[0]) for r in rows],'total':total,'limit':limit,'offset':offset,
             'nextOffset':next_offset if next_offset<total and next_offset<=MAX_OFFSET else None,
-            'coverage':{'total':coverage[0],'earliest':coverage[1],'latest':coverage[2],'sources':sources}}
+            'coverage':{'total':coverage[0],'earliest':coverage[1],'latest':coverage[2],'sources':sources,'historical':coverage[3]}}
