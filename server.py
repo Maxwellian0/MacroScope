@@ -212,14 +212,28 @@ def archive_store(items):
                 c.execute('INSERT INTO archive VALUES(?,?,?) ON CONFLICT(url) DO UPDATE SET payload=excluded.payload,published=excluded.published',(n['url'],json.dumps(n,ensure_ascii=False),n.get('date','')))
 def archive_items(params=None):
     # No historical DB is created at startup or by a request.
-    history=historical_archive.readable_path(Path(DB).parent)
-    with closing(sqlite3.connect(Path(DB).resolve().as_uri()+'?mode=ro',uri=True,timeout=10)) as c:
-        if history is not None:
-            c.create_function('history_key',1,historical_archive.canonical_url,deterministic=True)
-            c.execute('ATTACH DATABASE ? AS history',(history.resolve().as_uri()+'?mode=ro',))
-        c.execute('PRAGMA query_only=ON')
-        c.execute('BEGIN')
-        return archive_index.page(c,params,history=history is not None)
+    def read(history=None):
+        with closing(sqlite3.connect(Path(DB).resolve().as_uri()+'?mode=ro',uri=True,timeout=10)) as c:
+            if history is not None:
+                c.create_function('history_key',1,historical_archive.canonical_url,deterministic=True)
+                c.execute('ATTACH DATABASE ? AS history',(history.absolute().as_uri()+'?mode=ro',))
+            c.execute('PRAGMA query_only=ON')
+            c.execute('BEGIN')
+            return archive_index.page(c,params,history=history is not None)
+    try:
+        history=historical_archive.readable_path(Path(DB).parent)
+    except (OSError,ValueError):
+        history=None
+        unavailable=True
+    else:
+        unavailable=False
+    if history is not None:
+        try:return read(history)
+        except sqlite3.Error:
+            unavailable=True
+    result=read()
+    if unavailable:result['coverage']['historicalUnavailable']=True
+    return result
 
 # v0.4 data services; external calls are cached and fail explicitly.
 TRADE_CODES={'USA':842,'GBR':826,'CHN':156,'IND':699,'JPN':392,'CAN':124,'BRA':76,'AUS':36,'ZAF':710,'DEU':276,'FRA':251,'MEX':484,'IDN':360,'NGA':566,'SAU':682,'KOR':410,'ITA':381,'ESP':724,'NLD':528,'IRL':372,'VNM':704,'TWN':490}
