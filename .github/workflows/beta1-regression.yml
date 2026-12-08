@@ -1,7 +1,7 @@
 name: MacroScope regression
 on:
   push:
-    branches: ['v0.5-beta1-review', 'v0.5-beta2-review', 'v0.5-beta2.1-review', 'v0.5-beta3-review', 'v0.5-beta4-review', 'v0.5-beta5-review', 'v0.5-beta5-volume-review', 'v0.5-beta5.1-review', 'v0.5-beta5.2-review', 'v0.5-beta6-phase1-review', 'v0.5-beta6-phase1.1-review', 'v0.5-beta6-phase1.2-review', 'v0.5-beta6-phase1.3-review', 'v0.5-beta6-phase1.4-review', 'v0.5-beta7-phase1-review', 'v0.5-beta7-phase2-review', 'v0.5-launch']
+    branches: ['v0.5-beta1-review', 'v0.5-beta2-review', 'v0.5-beta2.1-review', 'v0.5-beta3-review', 'v0.5-beta4-review', 'v0.5-beta5-review', 'v0.5-beta5-volume-review', 'v0.5-beta5.1-review', 'v0.5-beta5.2-review', 'v0.5-beta6-phase1-review', 'v0.5-beta6-phase1.1-review', 'v0.5-beta6-phase1.2-review', 'v0.5-beta6-phase1.3-review', 'v0.5-beta6-phase1.4-review', 'v0.5-beta7-phase1-review', 'v0.5-beta7-phase2-review', 'v0.5-beta7-phase2.1-review', 'v0.5-launch']
   workflow_dispatch:
 permissions:
   contents: read
@@ -33,7 +33,7 @@ jobs:
           python-version: '3.13'
       - run: "pip install --only-binary=:all: -r requirements.txt"
       - run: python test_v4_backend.py
-      - run: python -m unittest -v test_v5_staging test_v5_moderation test_v5_intelligence test_v5_collection_fix test_v5_beta1 test_v5_credential_lab test_v5_beta2 test_v5_beta21 test_v5_beta3 test_v5_beta4 test_v5_beta5 test_v5_beta6_phase1 test_v5_beta7_archive test_v5_beta7_historical
+      - run: python -m unittest -v test_v5_staging test_v5_moderation test_v5_intelligence test_v5_collection_fix test_v5_beta1 test_v5_credential_lab test_v5_beta2 test_v5_beta21 test_v5_beta3 test_v5_beta4 test_v5_beta5 test_v5_beta6_phase1 test_v5_beta7_archive test_v5_beta7_historical test_v5_beta7_hardening
         env:
           MACROSCOPE_TEST_REDIS_URL: redis://127.0.0.1:${{ job.services.redis.ports[6379] }}
       - run: node test_v5_beta3_storage.js
@@ -87,7 +87,7 @@ jobs:
               --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
               --mount "type=bind,source=$GITHUB_WORKSPACE,target=/review,readonly" \
               -w /review -e MACROSCOPE_TEST_ASGI=1 -e MACROSCOPE_TEST_UPGRADE="$mode" \
-              macroscope-review:ci python -m unittest -v test_v5_staging test_v5_moderation test_v5_intelligence test_v5_collection_fix test_v5_beta1 test_v5_credential_lab test_v5_beta2 test_v5_beta21 test_v5_beta3 test_v5_beta4 test_v5_beta5 test_v5_beta6_phase1 test_v5_beta7_archive test_v5_beta7_historical
+              macroscope-review:ci python -m unittest -v test_v5_staging test_v5_moderation test_v5_intelligence test_v5_collection_fix test_v5_beta1 test_v5_credential_lab test_v5_beta2 test_v5_beta21 test_v5_beta3 test_v5_beta4 test_v5_beta5 test_v5_beta6_phase1 test_v5_beta7_archive test_v5_beta7_historical test_v5_beta7_hardening
           done
       - name: Private staging smoke test (no real volume or email)
         run: |
