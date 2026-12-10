@@ -318,6 +318,10 @@ def auth(c,headers):
         return None
     return user
 
+def factor_attempt_allowed(c,user):
+    # Shared account budget across login and authenticated step-up routes.
+    return not recovery.enabled(c,user) or LIMITS.allow(('mfa_factor',user.casefold()),12,300)
+
 def revoke_cookie(c,headers):
     token=cookie_token(headers)
     try: digest=sec.token_digest(token)
@@ -492,6 +496,7 @@ class Handler(BaseHTTPRequestHandler):
                     c.execute('BEGIN IMMEDIATE');user=auth(c,self.headers)
                     if not user:return self.sendjson({'error':'Sign in first.'},401)
                     if not LIMITS.allow(('privacy',user),5,300):return self.throttled()
+                    if not factor_attempt_allowed(c,user):return self.throttled()
                     data,clear=privacy.handle(c,user,d,MFA_BOX,SELF_SERVICE_ERASURE)
                     c.commit()
                 return self.sendjson(data,cookie='msid=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0' if clear else None)
@@ -505,6 +510,7 @@ class Handler(BaseHTTPRequestHandler):
                     if not LIMITS.allow(('security',key),8,300):return self.throttled()
                     if action.endswith('_start') and not LIMITS.allow(('security_start',key),3,900):return self.throttled()
                     if action in ('verify_start','reset_start') and not LIMITS.allow('mail_requests',80,86400):return self.throttled()
+                    if user and action not in ('reset_start','reset_finish') and not factor_attempt_allowed(c,user):return self.throttled()
                     data,delivery,clear=recovery.handle(c,user,d,MAIL,MFA_BOX)
                     c.commit()
                 if delivery and not MAIL.enqueue(*delivery) and action=='verify_start':
@@ -553,6 +559,7 @@ class Handler(BaseHTTPRequestHandler):
                             return self.sendjson({'error':'Sign-in unavailable; contact platform support.'},403)
                         if recovery.enabled(c,name) and not d.get('factor'):
                             return self.sendjson({'error':'Enter your authenticator or one-time recovery code to continue.','code':'mfa_required'},401)
+                        if not factor_attempt_allowed(c,name):return self.throttled()
                         if not recovery.factor(c,name,d.get('factor'),MFA_BOX):return self.sendjson({'error':'Incorrect authenticator or recovery code','code':'mfa_invalid'},401)
                         if CREDENTIAL_UPGRADE and not r['hash'].startswith(sec.PREFIX):
                             salt=secrets.token_hex(16);record=sec.PREFIX+sec.derive(p,salt,sec.ROUNDS)
@@ -570,6 +577,7 @@ class Handler(BaseHTTPRequestHandler):
                 elif action=='change_password':
                     if not LIMITS.allow(('password_change',user),5,300):return self.throttled()
                     r=c.execute('SELECT * FROM users WHERE name=?',(user,)).fetchone()
+                    if not factor_attempt_allowed(c,user):return self.throttled()
                     if not sec.verify(d.get('current'),r) or not recovery.factor(c,user,d.get('factor'),MFA_BOX):return self.sendjson({'error':'Incorrect password or authenticator/recovery code'},401)
                     salt,record=sec.new_record(d.get('new_password'))
                     # Never downgrade a migrated account, even with the upgrade flag off.
