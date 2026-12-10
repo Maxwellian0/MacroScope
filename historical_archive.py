@@ -253,9 +253,9 @@ def page_identity(raw):
     fingerprint=hashlib.sha256(json.dumps(rows,sort_keys=True,ensure_ascii=False,separators=(',',':')).encode()).hexdigest()
     return keys,fingerprint
 
-def next_step(c,root,source,year,request=fetch,sleep=time.sleep,clock=time.time):
+def next_step(c,root,source,year,request=fetch,sleep=time.sleep,clock=time.time,approval=None):
     try:
-        result=_next_step(c,root,source,year,request,sleep,clock)
+        result=_next_step(c,root,source,year,request,sleep,clock,approval=approval)
     except Paused:
         with c:c.execute('INSERT INTO import_status VALUES(?,?,?) ON CONFLICT(source) DO UPDATE SET status=excluded.status,updated=excluded.updated',(source,'cooldown',clock()))
         raise
@@ -392,6 +392,51 @@ def verify_snapshot(path):
     with os.fdopen(os.open(path,os.O_RDONLY|os.O_NOFOLLOW),'rb') as f:
         return {'records':count,'sha256':hashlib.file_digest(f,'sha256').hexdigest(),'bytes':path.stat().st_size}
 
+BACKUP_NAME=re.compile(r'historical-\d{8}T\d{12}Z\.db')
+
+def backup_entries(root):
+    folder=Path(root)/'historical_backups'
+    if not os.path.lexists(folder):return folder,[]
+    st=folder.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid!=os.geteuid() or stat.S_IMODE(st.st_mode)!=0o700:
+        raise ValueError('Unexpected backup directory')
+    entries=sorted(folder.iterdir(),key=lambda p:p.name)
+    if len(entries)>2:raise ValueError('Unexpected snapshot count; inspect manually')
+    for entry in entries:
+        if not BACKUP_NAME.fullmatch(entry.name):raise ValueError('Unexpected backup entry; preserve and inspect manually')
+        checked_path(entry)
+    return folder,entries
+
+def backup_inventory(root,retire=None,expected_hash=None):
+    """List verified snapshots, or explicitly retire the oldest of two.
+    Caller must independently verify encrypted external export and approve retirement.
+    """
+    import fcntl
+    root=Path(root)
+    if root.is_symlink() or not root.is_dir():raise ValueError('Invalid archive directory')
+    lock=root/(NAME+'.lock')
+    checked_path(lock)
+    if not lock.is_file():
+        folder,entries=backup_entries(root)
+        if entries or retire:raise ValueError('Historical writer lock missing')
+        return {'snapshots':[]}
+    fd=os.open(lock,os.O_RDONLY|os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd,(fcntl.LOCK_EX if retire else fcntl.LOCK_SH)|fcntl.LOCK_NB)
+        folder,entries=backup_entries(root)
+        evidence=[{'filename':p.name,**verify_snapshot(p)} for p in entries]
+        if retire is None:return {'snapshots':evidence}
+        if not BACKUP_NAME.fullmatch(retire) or len(entries)!=2 or retire!=entries[0].name:
+            raise ValueError('Only oldest of two verified snapshots may be retired')
+        if evidence[0]['sha256']!=expected_hash:raise ValueError('Retirement hash mismatch')
+        # Both snapshots verified above. Never touch account backups or live DB.
+        entries[0].unlink()
+        dirfd=os.open(folder,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:os.fsync(dirfd)
+        finally:os.close(dirfd)
+        return {'retired':retire,'snapshots':evidence[1:]}
+    finally:os.close(fd)
+
 def backup_history(root):
     import fcntl
     root=Path(root)
@@ -411,10 +456,8 @@ def backup_history(root):
         if not os.path.lexists(folder):folder.mkdir(mode=0o700)
         st=folder.lstat()
         if not stat.S_ISDIR(st.st_mode) or st.st_uid!=os.geteuid() or stat.S_IMODE(st.st_mode)!=0o700:raise ValueError('Unexpected backup directory')
-        entries=list(folder.iterdir())
-        for entry in entries:
-            if not re.fullmatch(r'historical-\d{8}T\d{12}Z\.db',entry.name):raise ValueError('Unexpected backup entry')
-            checked_path(entry)
+        _,entries=backup_entries(root)
+        for entry in entries:verify_snapshot(entry)
         if len(entries)>=2:raise ValueError('Two historical snapshots retained; export and review before another')
         stamp=dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
         final=folder/('historical-'+stamp+'.db')
@@ -474,7 +517,7 @@ def main():
             print(json.dumps(preview_collection('/data',args.source,args.year)),flush=True)
             return
         with store('/data') as c:
-            result=_next_step(c,'/data',args.source,args.year,approval=(args.expected_count,args.expected_manifest))
+            result=next_step(c,'/data',args.source,args.year,approval=(args.expected_count,args.expected_manifest))
             print(json.dumps(result),flush=True)
     except Paused as e:p.exit(2,'Publisher cooldown; retry no earlier than '+str(e.seconds)+' seconds.\n')
     except (ValueError,OSError,sqlite3.Error):p.exit(2,'Historical import stopped safely; inspect storage, publisher response and checkpoint before retrying.\n')
