@@ -23,6 +23,14 @@ const input=(name)=>{const tag=ctx.body.match(new RegExp('<input[^>]*\\bname="'+
   assert.match(ctx.body,/<details ontoggle="toggleLoginFactor\(this\)">/);
   const factor={disabled:true,value:''};ctx.toggleLoginFactor({open:true,querySelector:()=>factor});assert.equal(factor.disabled,false);
   factor.value='fixture';ctx.toggleLoginFactor({open:false,querySelector:()=>factor});assert.equal(factor.disabled,true);assert.equal(factor.value,'');
+  const challenge={disabled:true,value:'stale',required:false,focus(){this.focused=true}};
+  const details={open:false,querySelector:()=>challenge};
+  const dialog={open:true,querySelector:()=>details};
+  assert.equal(ctx.revealLoginFactor({code:'incorrect_password'},dialog),false);
+  assert.equal(challenge.disabled,true);
+  assert.equal(ctx.revealLoginFactor({code:'mfa_required'},dialog),true);
+  assert.equal(details.open,true);assert.equal(challenge.disabled,false);assert.equal(challenge.required,true);assert.equal(challenge.value,'');assert.equal(challenge.focused,true);
+  ctx.toggleLoginFactor({...details,open:false});assert.equal(challenge.required,false);assert.equal(challenge.disabled,true);
   run('authDialog(true)');assert.match(input('password'),/autocomplete="new-password"/);assert.doesNotMatch(ctx.body,/name="factor"/);
   ctx.state.user='fixture';run('authDialog()');
   for(const title of ['Profile and preferences','Account security','Privacy and data','Sign out all devices','Sign out'])assert.ok(ctx.body.includes(title));
@@ -38,6 +46,12 @@ const input=(name)=>{const tag=ctx.body.match(new RegExp('<input[^>]*\\bname="'+
   await run('passwordDialog()');assert.match(input('factor'),/required/);
   await run("privacyForm('export')");assert.match(input('factor'),/required/);
   await run('securityDialog()');assert.match(ctx.body,/is not available for privileged or MFA-protected accounts/);assert.match(ctx.body,/Replace recovery codes/);
+  const available={emailAvailable:true,emailTestOnly:true,mfaAvailable:true,mfaEnabled:false,mfaEnrollmentAllowed:true,recoveryCodes:0,sessions:1,emailRecoveryAllowed:true};
+  ctx.api=async()=>available;await run('securityDialog()');assert.match(ctx.body,/Set up authenticator/);
+  ctx.api=async()=>({...available,mfaEnabled:true,mfaRequired:true,emailRecoveryAllowed:false});
+  await run('securityDialog()');assert.match(ctx.body,/Authenticator protection is mandatory/);assert.doesNotMatch(ctx.body,/Disable authenticator/);
+  assert.equal(await run("securityForm('mfa_disable')"),false);
+  console.log('Beta 8 policy-aware MFA and login challenge rendering passed.');
   await run("securityForm('mfa_finish')");assert.match(input('code'),/maxlength="6"/);assert.doesNotMatch(ctx.body,/name="factor"/);
   ctx.state.user=null;run('resetDialog(false)');assert.match(input('name'),/autocomplete="username"/);assert.doesNotMatch(ctx.body,/name="new_password"/);
   run('resetDialog(true)');assert.match(input('code'),/autocomplete="one-time-code"/);assert.match(input('new_password'),/autocomplete="new-password"/);assert.match(input('confirm'),/autocomplete="new-password"/);
