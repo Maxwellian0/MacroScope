@@ -80,6 +80,35 @@ def enabled(c,name):
     return c.execute('SELECT 1 FROM account_mfa WHERE name=?',(name,)).fetchone() is not None
 
 
+def policy_flags(env=None):
+    env=os.environ if env is None else env
+    flags=[]
+    for key in ('MACROSCOPE_MFA_MEMBER_ENROLLMENT','MACROSCOPE_PRIVILEGED_MFA_REQUIRED'):
+        value=env.get(key,'0')
+        if value not in ('0','1'):raise ValueError(key+' must be 0 or 1')
+        flags.append(value=='1')
+    return tuple(flags)
+
+def enrollment_allowed(c,name):
+    role=mod.role(c,name)
+    return role in ('admin','moderator') or (role=='member' and policy_flags()[0])
+
+def privileged_required(c,name):
+    return policy_flags()[1] and mod.role(c,name) in ('admin','moderator')
+
+def require_enrolled(c,name,box):
+    if box is None or not enabled(c,name):
+        raise PermissionError('Authenticator enrolment required for privileged access.')
+
+def configure_policy(c,box,env=None):
+    members,required=policy_flags(env)
+    if (members or required) and box is None:raise ValueError('MFA policies require an encryption key')
+    if required:
+        rows=c.execute("SELECT u.name FROM users u JOIN member_control m ON m.name=u.name WHERE m.role IN ('admin','moderator') AND m.suspended=0").fetchall()
+        for row in rows:require_enrolled(c,row[0],box)
+        # Force fresh factor verification on privileged sessions after every startup.
+        for row in rows:sec.revoke_all(c,row[0])
+
 def totp(secret,step):
     key=base64.b32decode(secret,casefold=False)
     data=hmac.new(key,struct.pack('>Q',step),hashlib.sha1).digest()
@@ -100,10 +129,10 @@ def factor(c,name,code,box):
     if not row:return True
     if box is None:return False
     try:secret=box.decrypt(row['secret']).decode('ascii')
-    except (InvalidToken,ValueError):return False
+    except (InvalidToken,ValueError,TypeError):return False
     step=match_step(secret,code,row['last_step'])
     if step is not None:
-        c.execute('UPDATE account_mfa SET last_step=? WHERE name=?',(step,name));return True
+        return c.execute('UPDATE account_mfa SET last_step=? WHERE name=? AND last_step<?',(step,name,step)).rowcount==1
     if isinstance(code,str) and re.fullmatch(r'[0-9a-f]{32}',code):
         return c.execute('DELETE FROM account_recovery_codes WHERE name=? AND digest=?',(name,digest(code))).rowcount==1
     return False
@@ -127,7 +156,8 @@ def enroll_finish(c,name,credential,code,box):
     if box is None or enabled(c,name):raise ValueError('Authenticator setup unavailable.')
     row=c.execute('SELECT * FROM account_mfa_pending WHERE name=?',(name,)).fetchone()
     if not row or row['expires']<=time.time() or row['credential']!=digest(credential):raise ValueError('Setup expired; start again.')
-    secret=box.decrypt(row['secret']).decode('ascii')
+    try:secret=box.decrypt(row['secret']).decode('ascii')
+    except (InvalidToken,ValueError,TypeError):raise ValueError('Setup expired; start again.') from None
     step=match_step(secret,code,-1)
     if step is None:raise ValueError('Incorrect authenticator code.')
     c.execute('INSERT INTO account_mfa VALUES(?,?,?)',(name,row['secret'],step))
@@ -144,7 +174,7 @@ def rotate_codes(c,name):
 
 def status(c,name,mail,box):
     email=c.execute('SELECT email FROM account_emails WHERE name=?',(name,)).fetchone()
-    return {'emailAvailable':mail is not None,'emailTestOnly':mail is not None,'email':email[0] if email else None,'mfaAvailable':box is not None,'mfaEnabled':enabled(c,name),'recoveryCodes':c.execute('SELECT COUNT(*) FROM account_recovery_codes WHERE name=?',(name,)).fetchone()[0],'sessions':c.execute('SELECT COUNT(*) FROM sessions WHERE name=? AND expires>?',(name,time.time())).fetchone()[0],'emailRecoveryAllowed':mod.role(c,name)=='member' and not enabled(c,name)}
+    return {'emailAvailable':mail is not None,'emailTestOnly':mail is not None,'email':email[0] if email else None,'mfaAvailable':box is not None,'mfaEnabled':enabled(c,name),'mfaEnrollmentAllowed':box is not None and enrollment_allowed(c,name),'mfaRequired':privileged_required(c,name),'recoveryCodes':c.execute('SELECT COUNT(*) FROM account_recovery_codes WHERE name=?',(name,)).fetchone()[0],'sessions':c.execute('SELECT COUNT(*) FROM sessions WHERE name=? AND expires>?',(name,time.time())).fetchone()[0],'emailRecoveryAllowed':mod.role(c,name)=='member' and not enabled(c,name)}
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -195,6 +225,8 @@ def configure(c,env=None):
         if box is None:raise ValueError('MFA key is required for existing enrolled accounts')
         try:box.decrypt(row[0])
         except InvalidToken:raise ValueError('MFA encryption key does not match existing records') from None
+    # Validate policy before creating the provider worker. Changes roll back on failure.
+    configure_policy(c,box,env)
     api=env.get('MACROSCOPE_RESEND_API_KEY','');sender=env.get('MACROSCOPE_EMAIL_FROM','');recipient=env.get('MACROSCOPE_EMAIL_TEST_RECIPIENT','')
     if not any((api,sender,recipient)):return None,box
     if not all((api,sender,recipient)):raise ValueError('Configure email API key, sender and test recipient together, or omit all three')
@@ -252,18 +284,22 @@ def handle(c,user,d,mail,box):
         c.execute('DELETE FROM account_challenges WHERE name=?',(user,))
         return {'message':'Email verified.'},None,False
     if action=='mfa_start':
-        if mod.role(c,user) not in ('admin','moderator'):raise PermissionError('Authenticator enrollment is limited to privileged accounts in this increment.')
+        if not enrollment_allowed(c,user):raise PermissionError('Authenticator enrollment is not available for this account.')
         secret=enroll_start(c,user,row['hash'],box)
         return {'secret':secret,'message':'Add the setup key to your authenticator app. Use time-based, 6 digits, 30 seconds.'},None,False
     if action=='mfa_finish':
-        if mod.role(c,user) not in ('admin','moderator'):raise PermissionError('Authenticator enrollment is limited to privileged accounts.')
+        if not enrollment_allowed(c,user):raise PermissionError('Authenticator enrollment is not available for this account.')
         codes=enroll_finish(c,user,row['hash'],d.get('code'),box)
         c.execute('DELETE FROM account_challenges WHERE name=?',(user,));sec.revoke_all(c,user)
         return {'codes':codes,'message':'Authenticator enabled. Save these one-time recovery codes before signing in again.'},None,True
     if action=='mfa_rotate':
         if not enabled(c,user):raise ValueError('Authenticator not enabled.')
-        return {'codes':rotate_codes(c,user),'message':'Previous recovery codes are invalid. Store these securely.'},None,False
+        codes=rotate_codes(c,user)
+        c.execute('DELETE FROM account_challenges WHERE name=?',(user,))
+        sec.revoke_all(c,user)
+        return {'codes':codes,'message':'Previous recovery codes are invalid. Save these securely, then sign in again.'},None,True
     if action=='mfa_disable':
+        if privileged_required(c,user):raise PermissionError('Authenticator protection is mandatory for privileged accounts.')
         if not enabled(c,user):raise ValueError('Authenticator not enabled.')
         for table in ('account_mfa','account_mfa_pending','account_recovery_codes','account_challenges'):
             c.execute(f'DELETE FROM {table} WHERE name=?',(user,))
