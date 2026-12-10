@@ -317,6 +317,8 @@ def _next_step(c,root,source,year,request=fetch,sleep=time.sleep,clock=time.time
     if preview:
         return {'source':source,'year':year,'startMonth':start[0],'startOffset':start[1],'candidates':len(items),
                 'newRecords':new,'storedBefore':before,'storedAfter':before+new,'withinRowLimit':before+new<=ROW_CAP,
+                'freeBytes':shutil.disk_usage(root).free,'minimumImportFreeBytes':RESERVE+2*CAP,
+                'currentHistoricalBytes':(Path(root)/NAME).stat().st_size if (Path(root)/NAME).exists() else 0,
                 'sourceRows':audit[4] if audit else len(items),'sourceTotal':total if audit else None,
                 'emptyPublisherPage':bool(audit and total==0),'nextMonth':month,'nextOffset':offset,
                 'completeAfterBatch':bool(complete),'manifestSHA256':digest,
@@ -342,6 +344,7 @@ def _next_step(c,root,source,year,request=fetch,sleep=time.sleep,clock=time.time
 def preview_collection(root,source,year,request=fetch,sleep=time.sleep,clock=time.time):
     # Never create a database, lock or checkpoint. Existing live DB is read-only.
     root=Path(root)
+    if root.is_symlink() or not root.is_dir():raise ValueError('Invalid archive directory')
     path=readable_path(root)
     if path is None:
         # Minimal empty schema in RAM, no files created.
@@ -368,7 +371,7 @@ def publisher_progress(c,schema='history'):
         empty=c.execute('SELECT year,month FROM '+schema+'.import_pages WHERE n=0 ORDER BY year,month LIMIT 1200').fetchall() if key=='ons' and 'import_pages' in tables else []
         target_start=2006 if key=='fed' else 2020
         target_end=FINAL_YEAR()
-        processed={p[0] for p in periods if p[3]}
+        processed={r[0] for r in c.execute('SELECT year FROM '+schema+'.import_progress WHERE source=? AND complete=1',(key,))}
         out.append({'publisher':label,'stored':count,'completedYears':len(processed),
                     'periods':[{'year':p[0],'month':p[1],'offset':p[2],'complete':bool(p[3])} for p in periods],
                     'yearCounts':[{'year':int(y),'stored':n,'earliest':a,'latest':b} for y,n,a,b in yearly],
@@ -516,6 +519,10 @@ def main():
         if args.preview:
             print(json.dumps(preview_collection('/data',args.source,args.year)),flush=True)
             return
+        # Refuse any expansion without a verified existing historical snapshot.
+        # The operator must still verify the latest encrypted external export.
+        if readable_path('/data') is not None and not backup_inventory('/data')['snapshots']:
+            raise ValueError('Create and verify historical backup before expanding')
         with store('/data') as c:
             result=next_step(c,'/data',args.source,args.year,approval=(args.expected_count,args.expected_manifest))
             print(json.dumps(result),flush=True)
