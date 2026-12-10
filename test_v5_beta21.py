@@ -179,6 +179,15 @@ class RecoveryTests(base.StagingTests):
                 value=r.totp(secret,last+1)
                 self.assertTrue(r.factor(c,'fixture',value,self.box))
                 self.assertFalse(r.factor(c,'fixture',value,self.box))
+    def test_beta8_factor_budget_shared_across_routes(self):
+        cookie=self.admin();_,codes=self.enroll(cookie)
+        st,h,_=self.login(factor=codes[0]);self.assertEqual(st,200);current=h['Set-Cookie'].split(';')[0]
+        for _ in range(11):self.assertTrue(s.LIMITS.allow(('mfa_factor','fixture'),12,300))
+        self.assertEqual(self.login(factor=codes[1])[0],429)
+        self.assertEqual(self.security('mfa_rotate',current,current=self.pw,factor=codes[1])[0],429)
+        self.assertEqual(self.act('change_password',current,current=self.pw,new_password=self.new,factor=codes[1])[0],429)
+        self.assertEqual(self.req('/api/privacy',{'action':'export','current':self.pw,'factor':codes[1]},cookie=current)[0],429)
+        with s.transaction() as c:self.assertTrue(c.execute('SELECT 1 FROM account_recovery_codes WHERE digest=?',(r.digest(codes[1]),)).fetchone())
     def test_totp_rfc_vector(self):
         secret=base64.b32encode(b'12345678901234567890').decode()
         self.assertEqual(r.totp(secret,1),'287082');self.assertEqual(r.match_step(secret,'287082',0,59),1);self.assertIsNone(r.match_step(secret,'287082',1,59))
