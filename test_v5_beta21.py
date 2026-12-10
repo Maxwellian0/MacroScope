@@ -163,9 +163,20 @@ class RecoveryTests(base.StagingTests):
             self.security('reset_start',name='fixture');old_reset=self.mail.messages[-1][2]
             self.enroll(cookie)
             before=len(self.mail.messages)
-            self.assertEqual(self.security('reset_start',name='fixture')[2],self.security('reset_start',name='unknown')[2])
-            self.assertEqual(len(self.mail.messages),before)
-            self.assertEqual(self.security('reset_finish',name='fixture',code=old_reset,new_password=self.new)[0],400)
+            # verify_start, reset_start and mfa_start have already exhausted
+            # the account's shared start budget. Assert the real protection first.
+            self.assertEqual(self.security('reset_start',name='fixture')[0],429)
+            # Advance only the monotonic rate limiter, not wall time: the old
+            # reset proof would otherwise expire and hide an MFA recovery bypass.
+            with patch.object(s.LIMITS,'clock',return_value=s.LIMITS.clock()+901):
+                protected=self.security('reset_start',name='fixture')
+                unknown=self.security('reset_start',name='unknown')
+                self.assertEqual(protected[0],200)
+                self.assertEqual(unknown[0],200)
+                self.assertEqual(protected[2],unknown[2])
+                self.assertEqual(json.loads(protected[2]),{'message':r.GENERIC})
+                self.assertEqual(len(self.mail.messages),before)
+                self.assertEqual(self.security('reset_finish',name='fixture',code=old_reset,new_password=self.new)[0],400)
     def test_beta8_totp_replay_and_corrupted_setup(self):
         cookie=self.admin()
         st,_,body=self.security('mfa_start',cookie,current=self.pw);self.assertEqual(st,200)
