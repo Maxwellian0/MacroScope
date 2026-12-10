@@ -97,6 +97,88 @@ class RecoveryTests(base.StagingTests):
         self.assertEqual(self.req('/api/security',{'action':'verify_start'},cookie=cookie,origin=False)[0],403)
         self.assertEqual(self.req('/api/security',auth=False)[0],401)
         self.assertEqual(self.security('mfa_start',cookie,current=self.pw)[0],403)
+    def test_beta8_member_enrolment_and_challenge(self):
+        with patch.dict('os.environ',{'MACROSCOPE_MFA_MEMBER_ENROLLMENT':'1'}):
+            cookie=self.signup()
+            status=json.loads(self.req('/api/security',cookie=cookie)[2])
+            self.assertTrue(status['mfaEnrollmentAllowed'])
+            secret,codes=self.enroll(cookie)
+            self.assertIsNone(self.account(cookie)['user'])
+            st,h,body=self.login()
+            self.assertEqual(st,401);self.assertNotIn('Set-Cookie',h)
+            self.assertEqual(json.loads(body)['code'],'mfa_required')
+            st,h,body=self.login(password='incorrect password')
+            self.assertEqual(st,401);self.assertNotIn('code',json.loads(body))
+            self.assertEqual(self.login(factor='0000000')[0],401)
+            st,h,_=self.login(factor=codes[0]);self.assertEqual(st,200)
+            self.assertEqual(self.login(factor=codes[0])[0],401)
+            self.assertEqual(self.account(h['Set-Cookie'].split(';')[0])['user'],'fixture')
+    def test_beta8_mfa_policy_activation_fails_closed(self):
+        cookie=self.admin()
+        with s.transaction() as c:
+            for env in [{'MACROSCOPE_PRIVILEGED_MFA_REQUIRED':'1'},{'MACROSCOPE_MFA_MEMBER_ENROLLMENT':'true'},{'MACROSCOPE_PRIVILEGED_MFA_REQUIRED':'1','MACROSCOPE_MFA_KEY':Fernet.generate_key().decode()}]:
+                with self.assertRaises((ValueError,PermissionError)):r.configure(c,env)
+        self.assertEqual(self.account(cookie)['role'],'admin')
+    def test_beta8_required_privilege_blocks_unenrolled_sessions_and_login(self):
+        cookie=self.admin()
+        with patch.dict('os.environ',{'MACROSCOPE_PRIVILEGED_MFA_REQUIRED':'1'}):
+            self.assertIsNone(self.account(cookie)['user'])
+            self.assertEqual(self.req('/api/mod',cookie=cookie)[0],401)
+            st,h,_=self.login();self.assertEqual(st,403);self.assertNotIn('Set-Cookie',h)
+            self.assertEqual(self.req('/api/mod',{'action':'announce','body':'no','reason':'fixture'},cookie=cookie)[0],403)
+    def test_beta8_required_admin_cannot_disable_or_promote_unenrolled(self):
+        cookie=self.admin();_,codes=self.enroll(cookie)
+        self.signup('candidate')
+        with patch.dict('os.environ',{'MACROSCOPE_PRIVILEGED_MFA_REQUIRED':'1'}):
+            st,h,_=self.login(factor=codes[0]);self.assertEqual(st,200);current=h['Set-Cookie'].split(';')[0]
+            self.assertEqual(self.security('mfa_disable',current,current=self.pw,factor=codes[1])[0],403)
+            self.assertEqual(self.req('/api/mod',{'action':'promote','target':'candidate','reason':'fixture'},cookie=current)[0],403)
+            with s.transaction() as c:
+                self.assertTrue(r.enabled(c,'fixture'))
+                self.assertEqual(r.mod.role(c,'candidate'),'member')
+                self.assertTrue(c.execute('SELECT 1 FROM account_recovery_codes WHERE digest=?',(r.digest(codes[1]),)).fetchone())
+                r.configure_policy(c,self.box,{'MACROSCOPE_PRIVILEGED_MFA_REQUIRED':'1'})
+            self.assertIsNone(self.account(current)['user'])
+            self.assertEqual(self.login(factor=codes[1])[0],200)
+    def test_beta8_rotation_revokes_all_sessions(self):
+        cookie=self.admin();_,codes=self.enroll(cookie)
+        st,h,_=self.login(factor=codes[0]);self.assertEqual(st,200);one=h['Set-Cookie'].split(';')[0]
+        st,h,_=self.login(factor=codes[1]);self.assertEqual(st,200);two=h['Set-Cookie'].split(';')[0]
+        st,h,body=self.security('mfa_rotate',one,current=self.pw,factor=codes[2])
+        self.assertEqual(st,200);self.assertIn('Max-Age=0',h['Set-Cookie'])
+        self.assertIsNone(self.account(one)['user']);self.assertIsNone(self.account(two)['user'])
+        self.assertEqual(self.login(factor=codes[3])[0],401)
+        self.assertEqual(self.login(factor=json.loads(body)['codes'][0])[0],200)
+    def test_beta8_password_change_removes_pending_proofs(self):
+        cookie=self.admin()
+        self.assertEqual(self.security('mfa_start',cookie,current=self.pw)[0],200)
+        self.assertEqual(self.security('verify_start',cookie,current=self.pw,email='fixture@example.test')[0],200)
+        self.assertEqual(self.act('change_password',cookie,current=self.pw,new_password=self.new)[0],200)
+        with s.transaction() as c:
+            for table in ('account_mfa_pending','account_challenges','sessions'):
+                self.assertEqual(c.execute('SELECT count(*) FROM '+table+' WHERE name=?',('fixture',)).fetchone()[0],0)
+    def test_beta8_mfa_member_email_reset_blocked(self):
+        with patch.dict('os.environ',{'MACROSCOPE_MFA_MEMBER_ENROLLMENT':'1'}):
+            cookie=self.signup();self.verify_email(cookie)
+            self.security('reset_start',name='fixture');old_reset=self.mail.messages[-1][2]
+            self.enroll(cookie)
+            before=len(self.mail.messages)
+            self.assertEqual(self.security('reset_start',name='fixture')[2],self.security('reset_start',name='unknown')[2])
+            self.assertEqual(len(self.mail.messages),before)
+            self.assertEqual(self.security('reset_finish',name='fixture',code=old_reset,new_password=self.new)[0],400)
+    def test_beta8_totp_replay_and_corrupted_setup(self):
+        cookie=self.admin()
+        st,_,body=self.security('mfa_start',cookie,current=self.pw);self.assertEqual(st,200)
+        with s.transaction() as c:c.execute("UPDATE account_mfa_pending SET secret=? WHERE name='fixture'",(b'corrupt',))
+        self.assertEqual(self.security('mfa_finish',cookie,current=self.pw,code='123456')[0],400)
+        secret,codes=self.enroll(cookie)
+        with s.transaction() as c:
+            last=c.execute("SELECT last_step FROM account_mfa WHERE name='fixture'").fetchone()[0]
+            self.assertFalse(r.factor(c,'fixture',r.totp(secret,last),self.box))
+            with patch.object(r.time,'time',return_value=(last+1)*30):
+                value=r.totp(secret,last+1)
+                self.assertTrue(r.factor(c,'fixture',value,self.box))
+                self.assertFalse(r.factor(c,'fixture',value,self.box))
     def test_totp_rfc_vector(self):
         secret=base64.b32encode(b'12345678901234567890').decode()
         self.assertEqual(r.totp(secret,1),'287082');self.assertEqual(r.match_step(secret,'287082',0,59),1);self.assertIsNone(r.match_step(secret,'287082',1,59))
