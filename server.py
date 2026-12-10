@@ -313,7 +313,10 @@ def cookie_token(headers):
     return next((x.strip()[5:] for x in headers.get('Cookie','').split(';') if x.strip().startswith('msid=')),None)
 
 def auth(c,headers):
-    return sec.session_user(c,cookie_token(headers))
+    user=sec.session_user(c,cookie_token(headers))
+    if user and recovery.privileged_required(c,user) and (MFA_BOX is None or not recovery.enabled(c,user)):
+        return None
+    return user
 
 def revoke_cookie(c,headers):
     token=cookie_token(headers)
@@ -518,6 +521,13 @@ class Handler(BaseHTTPRequestHandler):
                 user=auth(c,self.headers);cookie=None
                 if user and not LIMITS.allow(('user',user),60,60):return self.throttled()
                 if path=='/api/mod':
+                    # Check target enrolment before assigning privileged authority.
+                    if recovery.policy_flags()[1]:
+                        if action=='claim' and user:recovery.require_enrolled(c,user,MFA_BOX)
+                        if action in ('promote','reinstate') and mod.role(c,user)=='admin':
+                            target=d.get('target')
+                            if isinstance(target,str) and (action=='promote' or c.execute("SELECT 1 FROM member_control WHERE name=? AND role IN ('admin','moderator')",(target,)).fetchone()):
+                                recovery.require_enrolled(c,target,MFA_BOX)
                     mod.action(c,user,d)
                     if action=='claim':
                         # Claim is the only self-directed privilege elevation. Rotate the session.
@@ -539,7 +549,11 @@ class Handler(BaseHTTPRequestHandler):
                         r=c.execute('SELECT * FROM users WHERE name=?',(name,)).fetchone()
                         if not sec.verify(p,r):return self.sendjson({'error':'Incorrect username or password'},401)
                         if mod.role(c,name)=='suspended':return self.sendjson({'error':'Account suspended'},403)
-                        if not recovery.factor(c,name,d.get('factor'),MFA_BOX):return self.sendjson({'error':'Incorrect authenticator or recovery code'},401)
+                        if recovery.privileged_required(c,name) and (MFA_BOX is None or not recovery.enabled(c,name)):
+                            return self.sendjson({'error':'Sign-in unavailable; contact platform support.'},403)
+                        if recovery.enabled(c,name) and not d.get('factor'):
+                            return self.sendjson({'error':'Enter your authenticator or one-time recovery code to continue.','code':'mfa_required'},401)
+                        if not recovery.factor(c,name,d.get('factor'),MFA_BOX):return self.sendjson({'error':'Incorrect authenticator or recovery code','code':'mfa_invalid'},401)
                         if CREDENTIAL_UPGRADE and not r['hash'].startswith(sec.PREFIX):
                             salt=secrets.token_hex(16);record=sec.PREFIX+sec.derive(p,salt,sec.ROUNDS)
                             c.execute('UPDATE users SET salt=?,hash=? WHERE name=?',(salt,record,name))
@@ -561,6 +575,8 @@ class Handler(BaseHTTPRequestHandler):
                     # Never downgrade a migrated account, even with the upgrade flag off.
                     if not CREDENTIAL_UPGRADE and not r['hash'].startswith(sec.PREFIX):record=password_hash(d['new_password'],salt)
                     c.execute('UPDATE users SET salt=?,hash=? WHERE name=?',(salt,record,user))
+                    for table in ('account_challenges','account_mfa_pending'):
+                        c.execute('DELETE FROM '+table+' WHERE name=?',(user,))
                     sec.revoke_all(c,user);user=None;cookie='msid=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0'
                 elif urllib.parse.urlparse(self.path).path=='/api/community':
                     community_action(c,user,d);c.commit();return self.sendjson(community(c))
