@@ -124,18 +124,30 @@ def parse_fed(raw,url,year):
     if not out or len(out)>2000:raise ValueError('Unexpected Federal Reserve archive shape')
     return list(out.values())
 
-def parse_ons(raw,year,month,offset):
+def ons_response(raw):
     d=json.loads(raw)
-    rows=d.get('releases')
-    if not isinstance(rows,list) or len(rows)>PAGE_SIZE:raise ValueError('Unexpected ONS response')
-    total=d.get('breakdown',{}).get('total')
+    if not isinstance(d,dict) or 'releases' not in d or not isinstance(d.get('breakdown'),dict):
+        raise ValueError('Unexpected ONS response')
+    total=d['breakdown'].get('total')
+    if type(total) is not int or not 0<=total<=100000:raise ValueError('Invalid ONS total')
+    rows=d['releases']
+    if rows is None and total==0:rows=[]
+    if not isinstance(rows,list) or len(rows)>PAGE_SIZE or any(not isinstance(row,dict) for row in rows):
+        raise ValueError('Unexpected ONS response')
+    return rows,total
+
+def parse_ons(raw,year,month,offset):
+    rows,total=ons_response(raw)
     if type(total) is not int or not 0<=total<=100000 or offset+len(rows)>total or (offset<total and not rows):
         raise ValueError('Invalid ONS pagination')
     out=[]
     for row in rows:
         desc=row.get('description',{})
+        if not isinstance(desc,dict):raise ValueError('Invalid ONS description')
         if desc.get('published') is not True or desc.get('cancelled') or desc.get('postponed'):continue
-        day=desc.get('release_date','')[:10];title=text_field(desc.get('title'))
+        stamp=desc.get('release_date')
+        if not isinstance(stamp,str):raise ValueError('Invalid ONS date')
+        day=stamp[:10];title=text_field(desc.get('title'))
         if not day.startswith(f'{year:04d}-{month:02d}-') or not title:raise ValueError('ONS release outside requested period')
         topic=tags(title)
         if not topic:continue
@@ -170,6 +182,8 @@ def fetch(url):
             except ValueError:
                 try:delay=int(email.utils.parsedate_to_datetime(value).timestamp()-time.time())+1
                 except (ValueError,TypeError,OverflowError):delay=300
+            # Preserve long legitimate pauses, but reject unrepresentable values.
+            if delay>10*365*86400:raise ValueError('Invalid publisher cooldown') from None
             raise Paused(max(60,delay)) from None
         raise ValueError('Publisher HTTP error '+str(e.code)) from None
 
@@ -227,7 +241,7 @@ def store(root):
     finally:os.close(fd)
 
 def page_identity(raw):
-    rows=json.loads(raw)['releases']
+    rows,_=ons_response(raw)
     keys=[]
     for row in rows:
         uri=row.get('uri')
@@ -253,15 +267,16 @@ def next_step(c,root,source,year,request=fetch,sleep=time.sleep,clock=time.time)
         raise
     return result
 
-def _next_step(c,root,source,year,request=fetch,sleep=time.sleep,clock=time.time):
+def _next_step(c,root,source,year,request=fetch,sleep=time.sleep,clock=time.time,preview=False,approval=None):
     if source not in SOURCES or not 2006<=year<=FINAL_YEAR():raise ValueError('Choose a completed year from 2006 onward')
-    space(root)
+    if not preview:space(root)
     paused=c.execute('SELECT until FROM source_pause WHERE source=?',(source,)).fetchone()
     if paused and paused[0]>clock():raise Paused(int(paused[0]-clock())+1)
     row=c.execute('SELECT month,offset,expected_total,complete FROM import_progress WHERE source=? AND year=?',(source,year)).fetchone() or (1,0,None,0)
     month,offset,expected,complete=row
     audit=None
-    if complete:return {'complete':True,'inserted':0,'month':month,'offset':offset}
+    if complete:return {'complete':True,'inserted':0,'month':month,'offset':offset,'alreadyComplete':True}
+    start=list(row)
     try:
         if source=='fed':
             url=fed_year_url(request(FED_INDEX),year);sleep(3)
@@ -291,8 +306,23 @@ def _next_step(c,root,source,year,request=fetch,sleep=time.sleep,clock=time.time
                 if month==12:complete=1
                 else:month+=1;offset=0;expected=None
     except Paused as e:
-        with c:c.execute('INSERT INTO source_pause VALUES(?,?) ON CONFLICT(source) DO UPDATE SET until=excluded.until',(source,clock()+e.seconds))
+        if not preview:
+            with c:c.execute('INSERT INTO source_pause VALUES(?,?) ON CONFLICT(source) DO UPDATE SET until=excluded.until',(source,clock()+e.seconds))
         raise
+    before=c.execute('SELECT count(*) FROM archive').fetchone()[0]
+    new=sum(c.execute('SELECT 1 FROM archive WHERE url=?',(item['url'],)).fetchone() is None for item in items)
+    manifest={'source':source,'year':year,'start':start,'next':[month,offset,expected,complete],
+              'records':sorted(items,key=lambda r:r['url']),'pageAudit':audit,'storedBefore':before,'new':new}
+    digest=hashlib.sha256(json.dumps(manifest,sort_keys=True,ensure_ascii=False,separators=(',',':')).encode()).hexdigest()
+    if preview:
+        return {'source':source,'year':year,'startMonth':start[0],'startOffset':start[1],'candidates':len(items),
+                'newRecords':new,'storedBefore':before,'storedAfter':before+new,'withinRowLimit':before+new<=ROW_CAP,
+                'sourceRows':audit[4] if audit else len(items),'sourceTotal':total if audit else None,
+                'emptyPublisherPage':bool(audit and total==0),'nextMonth':month,'nextOffset':offset,
+                'completeAfterBatch':bool(complete),'manifestSHA256':digest,
+                'earliest':min((r['date'] for r in items),default=None),'latest':max((r['date'] for r in items),default=None)}
+    if approval is not None and approval!=(len(items),digest):raise ValueError('Approved candidate count or fingerprint changed')
+    if before+new>ROW_CAP:raise ValueError('Historical record limit reached; checkpoint unchanged')
     space(root)
     with c:
         c.execute('BEGIN IMMEDIATE')
@@ -309,6 +339,22 @@ def _next_step(c,root,source,year,request=fetch,sleep=time.sleep,clock=time.time
         c.execute('INSERT INTO import_status VALUES(?,?,?) ON CONFLICT(source) DO UPDATE SET status=excluded.status,updated=excluded.updated',(source,'period complete' if complete else 'checkpoint saved',clock()))
     return {'complete':bool(complete),'inserted':after-before,'month':month,'offset':offset,'totalStored':after}
 
+def preview_collection(root,source,year,request=fetch,sleep=time.sleep,clock=time.time):
+    # Never create a database, lock or checkpoint. Existing live DB is read-only.
+    root=Path(root)
+    path=readable_path(root)
+    if path is None:
+        # Minimal empty schema in RAM, no files created.
+        with contextlib.closing(sqlite3.connect(':memory:')) as c:
+            c.executescript('CREATE TABLE archive(url TEXT PRIMARY KEY);CREATE TABLE source_pause(source TEXT,until REAL);CREATE TABLE import_progress(source TEXT,year INTEGER,month INTEGER,offset INTEGER,expected_total INTEGER,complete INTEGER);CREATE TABLE import_pages(year INTEGER,month INTEGER,offset INTEGER,fingerprint TEXT,n INTEGER);CREATE TABLE import_seen(year INTEGER,month INTEGER,key TEXT);')
+            c.execute('PRAGMA query_only=ON')
+            return _next_step(c,root,source,year,request,sleep,clock,preview=True)
+    if any(os.path.lexists(str(path)+s) for s in ('-journal','-wal','-shm')):raise ValueError('Historical sidecars require review')
+    with contextlib.closing(sqlite3.connect(path.absolute().as_uri()+'?mode=ro',uri=True,timeout=5)) as c:
+        c.execute('PRAGMA query_only=ON')
+        c.execute('BEGIN')
+        return _next_step(c,root,source,year,request,sleep,clock,preview=True)
+
 def publisher_progress(c,schema='history'):
     if schema not in ('history','main'):raise ValueError('Invalid schema')
     out=[]
@@ -318,7 +364,18 @@ def publisher_progress(c,schema='history'):
         periods=c.execute('SELECT year,month,offset,complete FROM '+schema+'.import_progress WHERE source=? ORDER BY year DESC LIMIT 30',(key,)).fetchall()
         pause=c.execute('SELECT until FROM '+schema+'.source_pause WHERE source=?',(key,)).fetchone()
         status=c.execute('SELECT status,updated FROM '+schema+'.import_status WHERE source=?',(key,)).fetchone() if 'import_status' in tables else None
-        out.append({'publisher':label,'stored':count,'completedYears':sum(bool(p[3]) for p in periods),'periods':[{'year':p[0],'month':p[1],'offset':p[2],'complete':bool(p[3])} for p in periods],'cooldownUntil':pause[0] if pause and pause[0]>time.time() else None,'status':status[0] if status else 'not started','updated':status[1] if status else None})
+        yearly=c.execute("SELECT substr(published,1,4),count(*),min(published),max(published) FROM "+schema+".archive WHERE json_extract(payload,'$.source')=? GROUP BY substr(published,1,4) ORDER BY 1 DESC LIMIT 100",(label,)).fetchall()
+        empty=c.execute('SELECT year,month FROM '+schema+'.import_pages WHERE n=0 ORDER BY year,month LIMIT 1200').fetchall() if key=='ons' and 'import_pages' in tables else []
+        target_start=2006 if key=='fed' else 2020
+        target_end=FINAL_YEAR()
+        processed={p[0] for p in periods if p[3]}
+        out.append({'publisher':label,'stored':count,'completedYears':len(processed),
+                    'periods':[{'year':p[0],'month':p[1],'offset':p[2],'complete':bool(p[3])} for p in periods],
+                    'yearCounts':[{'year':int(y),'stored':n,'earliest':a,'latest':b} for y,n,a,b in yearly],
+                    'targetStart':target_start,'targetEnd':target_end,
+                    'unprocessedTargetYears':[y for y in range(target_start,target_end+1) if y not in processed],
+                    'emptySourceMonths':[{'year':y,'month':m} for y,m in empty],
+                    'cooldownUntil':pause[0] if pause and pause[0]>time.time() else None,'status':status[0] if status else 'not started','updated':status[1] if status else None})
     return out
 
 def verify_snapshot(path):
@@ -381,26 +438,44 @@ def backup_history(root):
 def main():
     p=argparse.ArgumentParser(description='Approved bounded historical import; never invoked at startup')
     p.add_argument('--source',choices=SOURCES);p.add_argument('--year',type=int)
-    p.add_argument('--backup',action='store_true',help='Create an independent verified historical snapshot, without network access')
+    actions=p.add_mutually_exclusive_group()
+    actions.add_argument('--backup',action='store_true',help='Create an independent verified historical snapshot, without network access')
+    actions.add_argument('--preview',action='store_true',help='Preview one batch without writing any database')
+    actions.add_argument('--list-backups',action='store_true',help='Verify and list historical snapshots')
+    actions.add_argument('--retire-backup',metavar='FILENAME',help='Retire one older verified snapshot after external verification')
+    p.add_argument('--backup-sha256')
+    p.add_argument('--confirm-exported',action='store_true')
+    p.add_argument('--expected-count',type=int)
+    p.add_argument('--expected-manifest')
     p.add_argument('--steps',type=int,default=1,choices=range(1,11));p.add_argument('--confirm-import',action='store_true')
     args=p.parse_args()
-    if not args.backup and (not args.confirm_import or os.getenv('MACROSCOPE_HISTORICAL_IMPORT')!='1'):
+    maintenance=args.backup or args.list_backups or args.retire_backup
+    if not maintenance and not args.preview and (not args.confirm_import or os.getenv('MACROSCOPE_HISTORICAL_IMPORT')!='1'):
         p.error('Historical import disabled; explicit flag and environment opt-in required')
-    if args.backup and (args.source or args.year or args.confirm_import):p.error('Backup is separate from collection')
+    if maintenance and (args.source or args.year or args.confirm_import or args.expected_count is not None or args.expected_manifest):p.error('Backup is separate from collection')
+    if args.preview and (args.confirm_import or args.expected_count is not None or args.expected_manifest or os.getenv('MACROSCOPE_HISTORICAL_IMPORT')=='1'):p.error('Preview must run without import activation')
+    if args.steps!=1:p.error('One batch per approval')
+    if not maintenance and not args.preview and (args.expected_count is None or not 0<=args.expected_count<=2000 or not re.fullmatch(r'[a-f0-9]{64}',args.expected_manifest or '')):
+        p.error('Exact reviewed candidate count and manifest SHA-256 required')
+    if args.retire_backup and (not args.confirm_exported or not re.fullmatch(r'[a-f0-9]{64}',args.backup_sha256 or '')):p.error('Verified external export confirmation and SHA-256 required')
+    if not args.retire_backup and (args.confirm_exported or args.backup_sha256):p.error('Backup retirement options require explicit retirement')
     if os.geteuid()!=10001 or os.getenv('MACROSCOPE_MODE')!='staging' or os.getenv('RAILWAY_VOLUME_MOUNT_PATH')!='/data' or not Path('/data').is_mount() or Path('/data').is_symlink():
         p.error('Run only as the application user on the authorised staging volume')
-    if not args.backup and (args.source is None or args.year is None or not 2006<=args.year<=FINAL_YEAR()):p.error('Choose a source and completed year from 2006 onward')
+    if not maintenance and (args.source is None or args.year is None or not 2006<=args.year<=FINAL_YEAR()):p.error('Choose a source and completed year from 2006 onward')
     os.umask(0o077)
     try:
         if args.backup:
             print(json.dumps(backup_history('/data')),flush=True)
             return
+        if args.list_backups or args.retire_backup:
+            print(json.dumps(backup_inventory('/data',args.retire_backup,args.backup_sha256)),flush=True)
+            return
+        if args.preview:
+            print(json.dumps(preview_collection('/data',args.source,args.year)),flush=True)
+            return
         with store('/data') as c:
-            for _ in range(args.steps):
-                result=next_step(c,'/data',args.source,args.year)
-                print(json.dumps(result),flush=True)
-                if result['complete']:break
-                time.sleep(3)
+            result=_next_step(c,'/data',args.source,args.year,approval=(args.expected_count,args.expected_manifest))
+            print(json.dumps(result),flush=True)
     except Paused as e:p.exit(2,'Publisher cooldown; retry no earlier than '+str(e.seconds)+' seconds.\n')
     except (ValueError,OSError,sqlite3.Error):p.exit(2,'Historical import stopped safely; inspect storage, publisher response and checkpoint before retrying.\n')
 
