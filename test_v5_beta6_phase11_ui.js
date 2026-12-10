@@ -166,6 +166,12 @@ const input=(name)=>{const tag=ctx.body.match(new RegExp('<input[^>]*\\bname="'+
   assert.match(runForum("publisherProgress({publishers:[{publisher:'ONS',stored:100,completedYears:0,status:'checkpoint saved',periods:[{year:2008,month:1,offset:100}]}]})"),/100 stored publications/);
   assert.match(runForum("publisherProgress({publishers:[{publisher:'<script>fixture</script>',status:'review required'}]})"),/&lt;script&gt;fixture&lt;\/script&gt;/);
   assert.equal(runForum("publisherProgress({historicalUnavailable:true})"),'');
+  const coverageHTML=runForum("publisherProgress({publishers:[{publisher:'Federal Reserve',stored:233,completedYears:1,status:'period complete',yearCounts:[{year:2008,stored:233,earliest:'2008-01-02',latest:'2008-12-30'}],unprocessedTargetYears:[2006,2007,2009],emptySourceMonths:[{year:2008,month:1}]}]})");
+  assert.match(coverageHTML,/233 records/);
+  assert.match(coverageHTML,/2008-01-02 to 2008-12-30/);
+  assert.match(coverageHTML,/2006, 2007, 2009/);
+  assert.match(coverageHTML,/Zero API results do not mean no publications were issued/);
+  console.log('Phase 2.3 publisher coverage regression passed.');
   console.log('Phase 2.1 forum opt-in and publisher progress regression passed.');
 
   console.log('Phase 1.1 account form and autofill semantics regression passed (mocked DOM and server; not a real password manager test).');
