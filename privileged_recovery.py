@@ -108,12 +108,14 @@ def apply(c, operation, actor, target, actor_password, target_proof,
         raise RuntimeError('Last administrator protection.')
 
 
-def execute(c, operation, actor, target, **proofs):
+def execute(c, operation, actor, target, *, preflight=None, **proofs):
     """Serialize writes, rollback failed proofs; audit both outcome classes."""
     if c.in_transaction:
         raise RuntimeError('Fresh connection required.')
     c.execute('BEGIN IMMEDIATE')
     try:
+        if preflight is not None:
+            preflight(c)
         recent = c.execute("""SELECT count(*) FROM mod_audit
             WHERE action='operator_admin_denied'
             AND julianday(created)>=julianday('now','-15 minutes')""").fetchone()[0]
@@ -203,34 +205,11 @@ def main():
     try:
         with closing(sqlite3.connect(db.as_uri()+'?mode=rw',uri=True,timeout=10)) as c:
             c.row_factory = sqlite3.Row
-            # Backup comparison and mutation must share the same write lock.
-            c.execute('BEGIN IMMEDIATE')
-            try:
-                verify_backup(c,args.backup,args.sha256,root)
-                # Hold the lock: use a savepoint for failed proof audit and commit.
-                recent = c.execute("""SELECT count(*) FROM mod_audit WHERE
-                    action='operator_admin_denied' AND julianday(created)>=julianday('now','-15 minutes')""").fetchone()[0]
-                if recent >= 5:
-                    raise PermissionError('Operator attempts limited.')
-                c.execute('SAVEPOINT privileged_operation')
-                try:
-                    apply(c,args.operation,actor,target,actor_password,target_proof,
-                          actor_factor,target_factor,new_password,box)
-                except (ValueError,PermissionError):
-                    c.execute('ROLLBACK TO privileged_operation')
-                    c.execute('RELEASE privileged_operation')
-                    safe_actor=actor if NAME.fullmatch(actor) else 'unknown'
-                    safe_target=target if NAME.fullmatch(target) else 'unknown'
-                    mod.audit(c,'claimed:'+safe_actor,'operator_admin_denied',safe_target,
-                              'Operator request refused; no authority change')
-                    c.commit()
-                    raise PermissionError('Operator request refused.') from None
-                c.execute('RELEASE privileged_operation')
-                c.commit()
-            except BaseException:
-                if c.in_transaction:
-                    c.rollback()
-                raise
+            execute(c,args.operation,actor,target,
+                    preflight=lambda conn: verify_backup(conn,args.backup,args.sha256,root),
+                    actor_password=actor_password,target_proof=target_proof,
+                    actor_factor=actor_factor,target_factor=target_factor,
+                    new_password=new_password,box=box)
     except (ValueError, PermissionError, sqlite3.Error, OSError):
         parser.exit(1,'Operator request refused; inspect non-sensitive audit status before retrying.\n')
     print('Authorised operation complete. Reauthenticate and verify a fresh encrypted backup.')
