@@ -88,7 +88,8 @@ def action(c,user,d):
     elif a in ('suspend','reinstate','promote','demote'):
         if r!='admin':raise PermissionError('Administrator access required')
         value=target(c,'user',d.get('target'))
-        if value==user or role(c,value)=='admin':raise PermissionError('Cannot modify the owner account')
+        # Protect all administrator records, including suspended ones. No HTTP role removal.
+        if value==user or c.execute("SELECT 1 FROM member_control WHERE name=? AND role='admin'",(value,)).fetchone():raise PermissionError('Cannot modify the owner account')
         if a in ('suspend','reinstate'):
             c.execute('INSERT INTO member_control(name,suspended) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET suspended=excluded.suspended',(value,int(a=='suspend')))
             if a=='suspend':invalidate_authority(c,value)
